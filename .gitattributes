@@ -1,0 +1,4 @@
+# Keep LF line endings everywhere (CI and Docker run on Linux), whatever the local Git settings.
+* text=auto eol=lf
+*.png binary
+*.pdf binary

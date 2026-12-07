@@ -1,0 +1,62 @@
+# docker compose up --build   ->  UI on http://localhost:8501, API docs on http://localhost:8000/docs
+x-common: &common
+  build: .
+  image: ai-research-assistant:latest
+  env_file:
+    - path: .env
+      required: false
+  volumes:
+    - research-data:/app/data          # shared: parsed papers, analyses, plots, vector store
+  restart: unless-stopped
+
+x-mcp: &mcp
+  <<: *common
+  environment:
+    MCP_BIND_HOST: 0.0.0.0
+
+services:
+  search:
+    <<: *mcp
+    command: ["python", "-m", "research_assistant.mcp_servers.paper_search", "--transport", "http"]
+  reader:
+    <<: *mcp
+    command: ["python", "-m", "research_assistant.mcp_servers.paper_reader", "--transport", "http"]
+  citation:
+    <<: *mcp
+    command: ["python", "-m", "research_assistant.mcp_servers.citation_tool", "--transport", "http"]
+  comparison:
+    <<: *mcp
+    command: ["python", "-m", "research_assistant.mcp_servers.comparison_tool", "--transport", "http"]
+  plot:
+    <<: *mcp
+    command: ["python", "-m", "research_assistant.mcp_servers.plot_tool", "--transport", "http"]
+  github:
+    <<: *mcp
+    command: ["python", "-m", "research_assistant.mcp_servers.github_tool", "--transport", "http"]
+
+  api:
+    <<: *common
+    command: ["ra-api"]
+    environment:
+      MCP_TRANSPORT: http
+      MCP_HOST_OVERRIDES: "paper_search=search,paper_reader=reader,citation_tool=citation,comparison_tool=comparison,plot_tool=plot,github_tool=github"
+    ports: ["8000:8000"]
+    depends_on: [search, reader, citation, comparison, plot, github]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  ui:
+    <<: *common
+    command: ["streamlit", "run", "frontend/app.py", "--server.address=0.0.0.0", "--server.port=8501"]
+    environment:
+      API_URL: http://api:8000
+    ports: ["8501:8501"]
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  research-data:

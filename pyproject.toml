@@ -1,0 +1,57 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "research-assistant"
+version = "0.1.0"
+description = "Autonomous multi-agent research assistant: finds papers, analyses them, checks code reproducibility and writes literature reviews. Built on LangGraph + MCP."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    # MCP: pinned to v1 because langchain-mcp-adapters still imports mcp.server.fastmcp,
+    # which was renamed to MCPServer in mcp 2.x.
+    "mcp>=1.25,<2",
+    "langchain>=1.0",
+    "langchain-core>=1.0",
+    "langgraph>=1.0",
+    "langchain-mcp-adapters>=0.3.2",
+    "langchain-anthropic>=1.0",
+    "pydantic>=2.7",
+    "pydantic-settings>=2.3",
+    "python-dotenv>=1.0",
+    "httpx>=0.27",
+    "pymupdf>=1.24",
+    "matplotlib>=3.8",
+    "chromadb>=0.5",
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+]
+
+[project.optional-dependencies]
+rag = ["sentence-transformers>=3.0"]  # real embeddings; without it set EMBEDDING_BACKEND=hash
+ui = ["streamlit>=1.38", "pandas>=2.0"]
+openai = ["langchain-openai>=1.0"]
+ollama = ["langchain-ollama>=1.0"]
+dev = ["pytest>=8", "pytest-asyncio>=0.23", "respx>=0.21", "ruff>=0.6", "langchain-openai>=1.0"]
+
+[project.scripts]
+ra-servers = "research_assistant.mcp_servers.run_all:main"
+ra-api = "research_assistant.api.main:run"
+ra-research = "research_assistant.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = ["E501", "B008"]
