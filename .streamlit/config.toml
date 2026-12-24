@@ -1,0 +1,48 @@
+# Streamlit settings for the UI. Streamlit reads this from the folder you start it in,
+# so run `streamlit run frontend/app.py` from the repository root.
+# Options: https://docs.streamlit.io/develop/api-reference/configuration/config.toml
+
+[client]
+toolbarMode = "minimal"           # hide developer menu items (rerun, clear cache) from users
+
+[browser]
+gatherUsageStats = false
+
+# ---------------------------------------------------------------- theme
+# Shared by light and dark. Users pick light/dark in the ⋮ menu; it follows the OS by default.
+[theme]
+font = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap, sans-serif"
+headingFont = "Source Serif 4:https://fonts.googleapis.com/css2?family=Source+Serif+4:wght@600;700&display=swap, serif"
+codeFont = "JetBrains Mono:https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&display=swap, monospace"
+headingFontWeights = [700, 600, 600, 600, 600, 600]
+baseFontSize = 15
+baseRadius = "0.6rem"
+buttonRadius = "0.5rem"
+showSidebarBorder = false
+linkUnderline = false
+# Indigo, teal, amber, rose, sky, violet, emerald, orange: distinct in both light and dark mode.
+chartCategoricalColors = ["#6366f1", "#14b8a6", "#f59e0b", "#f43f5e", "#0ea5e9", "#8b5cf6", "#10b981", "#f97316"]
+
+[theme.light]
+primaryColor = "#4f46e5"
+backgroundColor = "#ffffff"
+secondaryBackgroundColor = "#f4f5f9"
+textColor = "#1e2130"
+borderColor = "#e3e5ee"
+linkColor = "#4338ca"
+
+[theme.light.sidebar]
+backgroundColor = "#f6f7fb"
+secondaryBackgroundColor = "#eceef6"
+
+[theme.dark]
+primaryColor = "#6366f1"
+backgroundColor = "#0f1117"
+secondaryBackgroundColor = "#1a1d29"
+textColor = "#e6e8f0"
+borderColor = "#2a2e3d"
+linkColor = "#a5b4fc"
+
+[theme.dark.sidebar]
+backgroundColor = "#141722"
+secondaryBackgroundColor = "#1f2333"

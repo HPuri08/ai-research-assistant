@@ -18,7 +18,7 @@ LORA, PREFIX = "arxiv:2106.09685", "arxiv:2101.00190"
 def test_ui_when_api_is_down(monkeypatch):
     monkeypatch.setenv("API_URL", "http://127.0.0.1:9")  # nothing listens on port 9
     at = AppTest.from_file(APP, default_timeout=30)
-    at.session_state["job_id"] = JOB
+    at.query_params["job"] = JOB
     at.run()
     assert not at.exception
     assert any("Cannot reach the backend API" in e.value for e in at.error)
@@ -29,6 +29,7 @@ def test_ui_start_page_without_api(monkeypatch):
     at = AppTest.from_file(APP, default_timeout=30).run()
     assert not at.exception
     assert at.title[0].value.endswith("AI Research Assistant")
+    assert any("Cannot reach the backend API" in e.value for e in at.error)
 
 
 # ---------------------------------------------------------------------------- mocked API
@@ -160,9 +161,46 @@ def api(monkeypatch):
 
 
 def open_job() -> AppTest:
+    """Open the Research page the way a shareable link does: ?job=<id>."""
     at = AppTest.from_file(APP, default_timeout=30)
-    at.session_state["job_id"] = JOB
+    at.query_params["job"] = JOB
     return at.run()
+
+
+def test_ui_start_research_opens_the_research_page(api):
+    start = api.post("/research").mock(return_value=Response(202, json={"job_id": JOB, "status": "queued"}))
+    api.get(f"/research/{JOB}").mock(return_value=Response(200, json=status("running", EVENTS[:2])))
+    at = AppTest.from_file(APP, default_timeout=30).run()
+    assert not at.exception
+    assert any("Recent reviews" in h.value for h in at.subheader)
+    at.text_area(key="question").set_value("How do adapters compare to LoRA for LLM fine-tuning?").run()
+    next(b for b in at.button if b.label == "Start research").click().run()
+    assert not at.exception
+    assert start.called and b'"require_approval":true' in start.calls.last.request.content
+    assert at.session_state["job_id"] == JOB
+    assert at.query_params["job"] == JOB
+    assert at.get("progress")  # the Research page with the live progress bar
+
+
+def test_ui_ask_again_fills_the_new_research_form(api):
+    api.get(f"/research/{JOB}").mock(return_value=Response(200, json=status("done", EVENTS)))
+    api.get(f"/research/{JOB}/result").mock(return_value=Response(200, json=RESULT))
+    at = open_job()
+    next(b for b in at.button if b.label == "Ask again").click().run()
+    assert not at.exception
+    assert at.text_area(key="question").value == RESULT["question"]
+
+
+def test_ui_source_opens_paper_dialog(api):
+    api.get(f"/research/{JOB}").mock(return_value=Response(200, json=status("done", EVENTS)))
+    api.get(f"/research/{JOB}/result").mock(return_value=Response(200, json=RESULT))
+    at = open_job()
+    assert not any(md.value.startswith("### [2]") for md in at.markdown)
+    at.button(key="source_2").click().run()
+    assert not at.exception
+    assert any(md.value.startswith(f"### [2] {PAPERS[1]['title']}") for md in at.markdown)
+    at.run()  # any later rerun leaves the dialog closed
+    assert not any(md.value.startswith("### [2]") for md in at.markdown)
 
 
 def test_ui_results_page(api):
@@ -238,6 +276,9 @@ def test_ui_ask_tab(api):
     at.chat_input(key="chat_input").set_value("Which datasets did [2] use?").run()
     assert not at.exception
     assert ask.called and ask.calls.last.request.content == b'{"message":"Which datasets did [2] use?"}'
+    # the new turn is drawn in place below the saved history, without a page rerun
+    assert [m.name for m in at.chat_message] == ["user", "assistant", "user", "assistant"]
+    assert any("Which datasets did [2] use?" in md.value for md in at.markdown)
 
 
 def test_ui_ask_error_does_not_break_other_tabs(api):

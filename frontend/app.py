@@ -2,11 +2,15 @@
 
 Run: streamlit run frontend/app.py   (API_URL defaults to http://127.0.0.1:8000)
 
-Layout
-  sidebar   new question (with examples and options) + searchable job history
-  progress  pipeline stepper, progress bar and live activity log (polls only while a job is active)
-  approval  editable table: tick the papers to analyse, then approve
-  results   tabs: Review · Papers · Compare · Code · Gaps · Plan & run · Export
+Pages (top navigation, st.navigation)
+  New research   /          question, examples and options; how it works; recent reviews
+  Research       /research  the open job (?job=<id>, shareable):
+                   progress  pipeline stepper, progress bar and live activity log (polls only while active)
+                   approval  editable table: tick the papers to analyse, then approve
+                   results   tabs: Review · Ask · Papers · Compare · Code · Gaps · Plan & run · Export
+  History        /history   searchable, filterable table of every job; click a row to open it
+Dialogs
+  paper details  opened from a row of the Papers tab or a source in the Review tab
 """
 
 from __future__ import annotations
@@ -89,7 +93,7 @@ def api(method: str, path: str, **kwargs):
         st.stop()
     if resp.status_code == 404 and path.startswith("/research/"):
         st.warning("This job is not known to the API. Jobs that had not finished are lost when the API restarts. "
-                   "Start a new research question in the sidebar.")
+                   "Start a new one on the New research page.")
         st.session_state.pop("job_id", None)
         st.query_params.clear()
         st.stop()
@@ -214,93 +218,122 @@ class Ctx:
         return text
 
 
-# ====================================================================== sidebar
+# ====================================================================== navigation helpers
+# The Page objects (NEW_PAGE, JOB_PAGE, HISTORY_PAGE) are created at the bottom of this file, before any page runs.
+def open_job_page(job_id: str) -> None:
+    st.session_state.job_id = job_id
+    st.switch_page(JOB_PAGE, query_params={"job": job_id})
+
+
 def use_example() -> None:
     if choice := st.session_state.get("example"):
         st.session_state.question = EXAMPLES[choice]
     st.session_state.example = None
 
 
-def open_job(job_id: str) -> None:
-    st.session_state.job_id = job_id
+# ====================================================================== page: new research
+HOW_IT_WORKS = [
+    ("🔎", "Find", "Plans searches, queries arXiv and Semantic Scholar, and picks the papers that matter."),
+    ("🔬", "Read", "Reads each paper and extracts methods, equations and results, each backed by a quote."),
+    ("🐙", "Check code", "Finds the official GitHub repository and scores how reproducible it is."),
+    ("✍️", "Write", "Compares approaches, finds research gaps and writes a review with checked citations."),
+]
 
 
-def reuse_question(question: str) -> None:
-    st.session_state.question = question
+def new_research_page() -> None:
+    # "Ask again" on the Research page leaves the question here. A plain key, not the widget's: Streamlit drops
+    # a widget's state when you leave the page it lives on.
+    if draft := st.session_state.pop("draft_question", None):
+        st.session_state.question = draft
 
-
-def sidebar() -> list[dict] | None:
-    with st.sidebar:
-        st.header("New research")
+    st.title("📚 AI Research Assistant")
+    st.markdown("Ask a research question. A team of agents finds the right papers, reads them in full, checks their "
+                "code and writes a **cited literature review** whose numbers and references are verified.")
+    with st.container(border=True):
         st.text_area(
-            "Research question", key="question", height=120,
+            "Research question", key="question", height=110,
             placeholder="e.g. How do parameter-efficient fine-tuning methods for LLMs compare in accuracy and memory cost?",
         )
         st.pills("Try an example", list(EXAMPLES), key="example", on_change=use_example)
-        with st.expander("Options", icon=":material/tune:"):
-            max_papers = st.slider("Papers to analyse", 2, 12, 6, help="More papers = a broader review, but slower and costlier.")
+        papers, recency, approve = st.columns(3, gap="large")
+        max_papers = papers.slider("Papers to analyse", 2, 12, 6,
+                                   help="More papers = a broader review, but slower and costlier.")
+        with recency:
             recent = st.toggle("Only recent papers")
             year_from = st.number_input("From year", 1990, 2100, 2020) if recent else None
-            approval = st.toggle("Let me approve the paper list first", value=True,
-                                 help="Pause after paper selection so you can add or remove papers before analysis.")
+        approval = approve.toggle("Let me approve the paper list first", value=True,
+                                  help="Pause after paper selection so you can add or remove papers before analysis.")
         question = (st.session_state.get("question") or "").strip()
-        if st.button("Start research", type="primary", icon=":material/rocket_launch:", width="stretch",
+        if st.button("Start research", type="primary", icon=":material/rocket_launch:",
                      disabled=len(question) < 10, help="At least 10 characters"):
             job = api("POST", "/research", json={"question": question, "max_papers": max_papers,
                                                   "year_from": year_from, "require_approval": approval})
-            st.session_state.job_id = job["job_id"]
-            st.toast("Research started", icon="🚀")
-            st.rerun()
+            open_job_page(job["job_id"])
 
-        st.divider()
-        st.subheader("History")
-        jobs = list_jobs()
-        if jobs is None:
-            st.error(f"API not reachable at {API_URL}. Start it with `ra-api`.")
-            return None
-        if not jobs:
-            st.caption("No research yet.")
-            return jobs
-        query = st.text_input("Filter history", placeholder="Filter by question", icon=":material/search:",
-                              label_visibility="collapsed")
-        shown = [j for j in jobs if query.lower() in j["question"].lower()]
-        current = st.session_state.get("job_id")
-        for j in shown[:15]:
-            label, _, icon = STATUS_STYLE.get(j["status"], (j["status"], "gray", "•"))
-            st.button(f"{icon} {short(j['question'], 44)}", key=f"job_{j['job_id']}", width="stretch",
-                      type="primary" if j["job_id"] == current else "secondary",
-                      help=f"{label} · started {j['created_at'][:16].replace('T', ' ')} UTC",
-                      on_click=open_job, args=(j["job_id"],))
-        if len(shown) > 15:
-            st.caption(f"{len(shown) - 15} older jobs hidden. Use the filter to find them.")
-        return jobs
-
-
-def landing(jobs: list[dict] | None) -> None:
-    st.markdown(
-        "Ask a research question. A team of agents finds the right papers, reads them in full, checks their code "
-        "and writes a **cited literature review** whose numbers and references are verified."
-    )
-    steps = [
-        ("🔎", "Find", "Plans searches, queries arXiv and Semantic Scholar, and picks the papers that matter."),
-        ("🔬", "Read", "Reads each paper and extracts methods, equations and results, each backed by a quote."),
-        ("🐙", "Check code", "Finds the official GitHub repository and scores how reproducible it is."),
-        ("✍️", "Write", "Compares approaches, finds research gaps and writes a review with checked citations."),
-    ]
-    for col, (icon, title, text) in zip(st.columns(4), steps, strict=True):
+    st.subheader("How it works")
+    for col, (icon, title, text) in zip(st.columns(4), HOW_IT_WORKS, strict=True):
         with col.container(border=True, height="stretch"):
             st.markdown(f"### {icon}\n**{title}**")
             st.caption(text)
-    st.markdown("Write a question in the sidebar, or pick an example there, to get started.")
-    done = [j for j in jobs or [] if j["status"] == "done"][:4]
+
+    jobs = list_jobs()
+    if jobs is None:
+        st.error(API_DOWN_HELP)
+        return
+    done = [j for j in jobs if j["status"] == "done"][:4]
     if done:
-        st.subheader("Recent reviews")
-        for col, j in zip(st.columns(len(done)), done, strict=True):
+        title, more = st.columns([4, 1], vertical_alignment="bottom")
+        title.subheader("Recent reviews")
+        more.page_link(HISTORY_PAGE, label="All research", icon=":material/arrow_forward:")
+        for col, j in zip(st.columns(4), done, strict=False):
             with col.container(border=True, height="stretch"):
                 st.markdown(f"**{short(j['question'], 90)}**")
                 st.caption(j["created_at"][:10])
-                st.button("Open", key=f"open_{j['job_id']}", icon=":material/arrow_forward:",
-                          on_click=open_job, args=(j["job_id"],))
+                if st.button("Open", key=f"open_{j['job_id']}", icon=":material/arrow_forward:"):
+                    open_job_page(j["job_id"])
+
+
+# ====================================================================== page: history
+def history_page() -> None:
+    st.header("History")
+    jobs = list_jobs()
+    if jobs is None:
+        st.error(API_DOWN_HELP)
+        return
+    if not jobs:
+        st.info("No research yet.", icon=":material/history:")
+        st.page_link(NEW_PAGE, label="Start your first research", icon=":material/add_circle:")
+        return
+
+    search, filters = st.columns([3, 2], vertical_alignment="bottom")
+    query = search.text_input("Filter by question", placeholder="Filter by question", icon=":material/search:",
+                              label_visibility="collapsed")
+    present = [s for s in STATUS_STYLE if any(j["status"] == s for j in jobs)]
+    wanted = filters.pills("Status", present, selection_mode="multi", key="history_status",
+                           format_func=lambda s: f"{STATUS_STYLE[s][2]} {STATUS_STYLE[s][0]}", label_visibility="collapsed")
+    shown = [j for j in jobs if query.lower() in j["question"].lower() and (not wanted or j["status"] in wanted)]
+    if not shown:
+        st.info("No research matches the filter.")
+        return
+    st.caption(f"{len(shown)} of {len(jobs)} · click a row to open it")
+    current = st.session_state.get("job_id")
+    table = pd.DataFrame([{
+        "status": f"{STATUS_STYLE.get(j['status'], ('', '', '•'))[2]} {STATUS_STYLE.get(j['status'], (j['status'],))[0]}",
+        "question": ("● " if j["job_id"] == current else "") + j["question"],
+        "started": pd.to_datetime(j["created_at"], utc=True, errors="coerce"),
+        "job": j["job_id"],
+    } for j in shown])
+    event = st.dataframe(
+        table, key="history_table", on_select="rerun", selection_mode="single-row", hide_index=True, width="stretch",
+        column_config={
+            "status": st.column_config.TextColumn("Status", width="medium"),
+            "question": st.column_config.TextColumn("Question", width="large", help="● the research that is open now"),
+            "started": st.column_config.DatetimeColumn("Started (UTC)", format="D MMM YYYY, HH:mm"),
+            "job": st.column_config.TextColumn("Job", width="small"),
+        },
+    )
+    if event.selection.rows:
+        open_job_page(shown[event.selection.rows[0]]["job_id"])
 
 
 # ====================================================================== progress
@@ -351,7 +384,7 @@ def pipeline_state(events: list[dict], status: str) -> tuple[dict[str, str], flo
     return states, min(finished / len(STAGES), 1.0), caption
 
 
-def job_header(status: dict) -> None:
+def job_header(status: dict, actions: bool = True) -> None:
     label, color, icon = STATUS_STYLE.get(status["status"], (status["status"], "gray", "•"))
     events = status.get("events") or []
     left, right = st.columns([6, 1], vertical_alignment="bottom")
@@ -364,8 +397,10 @@ def job_header(status: dict) -> None:
                 st.badge(fmt_duration((end - parse_ts(events[0]["ts"])).total_seconds()),
                          icon=":material/schedule:", color="gray")
             st.badge(f"job {status['job_id']}", icon=":material/tag:", color="gray")
-    right.button("Ask again", icon=":material/edit:", on_click=reuse_question, args=(status["question"],),
-                 help="Copy this question into the sidebar to run it again with different options.", width="stretch")
+    if actions and right.button("Ask again", icon=":material/edit:", width="stretch",
+                                help="Open this question on the New research page to run it again with different options."):
+        st.session_state.draft_question = status["question"]
+        st.switch_page(NEW_PAGE)
 
 
 def render_progress(status: dict) -> None:
@@ -392,7 +427,7 @@ def live_progress(job_id: str) -> None:
     status = api("GET", f"/research/{job_id}")
     if not is_live(status):
         st.rerun()
-    job_header(status)
+    job_header(status, actions=False)  # no page switch from inside a polling fragment
     render_progress(status)
 
 
@@ -496,12 +531,13 @@ def review_tab(ctx: Ctx) -> None:
             source = st.radio("Source", list(ctx.number.values()), key="review_source",
                               format_func=lambda n: f"[{n}] {short(ctx.papers[n - 1]['title'], 45)}")
         st.markdown("**Sources**")
+        st.caption("Click a source to see its details.")
         uncited = set(check.get("uncited_sources") or [])
         for p in ctx.papers:
             n = ctx.number[p["paper_id"]]
             note = " · *not cited*" if n in uncited else ""
-            st.markdown(f"**[{n}]** [{short(p['title'], 70)}]({p.get('url') or paper_url(p['paper_id'])}) "
-                        f"({p.get('year') or 'n.d.'}){note}")
+            st.button(f"**[{n}]** {short(p['title'], 70)} ({p.get('year') or 'n.d.'}){note}", key=f"source_{n}",
+                      type="tertiary", on_click=open_paper, args=(p["paper_id"],))
         if check.get("invalid_citations"):
             st.warning(f"The review cites numbers that are not sources: {check['invalid_citations']}.")
 
@@ -553,8 +589,10 @@ def papers_tab(ctx: Ctx) -> None:
         st.info("No paper matches the filter.")
         return
     table = pd.DataFrame(rows)
-    event = st.dataframe(
-        table, key="papers_table", on_select="rerun", selection_mode="single-row", hide_index=True, width="stretch",
+    st.session_state.papers_table_ids = [r["paper_id"] for r in rows]
+    st.dataframe(
+        table, key=f"papers_table_{st.session_state.get('papers_table_n', 0)}", on_select=open_selected_paper,
+        selection_mode="single-row", hide_index=True, width="stretch",
         column_order=["#", "title", "year", "approach", "role", "citations", "evidence", "grounding", "code"],
         column_config={
             "#": st.column_config.NumberColumn(width="small"),
@@ -566,11 +604,7 @@ def papers_tab(ctx: Ctx) -> None:
                 help="Share of this paper's extracted numbers whose quote was found in the paper."),
         },
     )
-    picked = event.selection.rows if event and event.selection else []
-    index = picked[0] if picked and picked[0] < len(rows) else 0
-    if not picked:
-        st.caption("Click a row to see that paper's analysis.")
-    paper_detail(ctx, rows[index]["paper_id"])
+    st.caption("Click a row to see that paper's analysis.")
 
     candidates = ctx.result.get("candidates") or []
     if candidates:
@@ -591,11 +625,31 @@ def papers_tab(ctx: Ctx) -> None:
             )
 
 
+def open_paper(paper_id: str) -> None:
+    st.session_state.open_paper = paper_id  # results_view opens the dialog on this run
+
+
+def open_selected_paper() -> None:
+    """on_select of the Papers table. The table then gets a new key, so no row stays selected and the same
+    row can be clicked again."""
+    n = st.session_state.get("papers_table_n", 0)
+    rows = st.session_state[f"papers_table_{n}"]["selection"]["rows"]
+    ids = st.session_state.get("papers_table_ids") or []
+    if rows and rows[0] < len(ids):
+        open_paper(ids[rows[0]])
+        st.session_state.papers_table_n = n + 1
+
+
+@st.dialog("Paper details", width="large", icon=":material/description:")
+def paper_dialog(ctx: Ctx, pid: str) -> None:
+    paper_detail(ctx, pid)
+
+
 def paper_detail(ctx: Ctx, pid: str) -> None:
     p = next(p for p in ctx.papers if p["paper_id"] == pid)
     a, g, r = ctx.analyses.get(pid), ctx.grounding.get(pid) or {}, ctx.code.get(pid) or {}
     selection = p.get("selection") or {}
-    with st.container(border=True):
+    with st.container():
         st.markdown(f"### [{ctx.number[pid]}] {p['title']}")
         authors = ", ".join(p.get("authors", [])[:6]) + (" et al." if len(p.get("authors", [])) > 6 else "")
         st.caption(f"{authors} · {p.get('venue') or 'arXiv'} · {p.get('year') or 'n.d.'} · "
@@ -893,7 +947,10 @@ def ask_starter() -> None:
     st.session_state.chat_starter = None
 
 
+@st.fragment
 def ask_tab(ctx: Ctx, job_id: str) -> None:
+    """A fragment: sending a question reruns only this function, not the whole page. The other tabs aren't
+    rebuilt and the Ask tab stays open. The new turn is drawn in place, so no st.rerun() is needed."""
     data, error = chat_call("GET", f"/research/{job_id}/chat", timeout=30)
     if error:
         st.error(error, icon=":material/error:")
@@ -913,24 +970,31 @@ def ask_tab(ctx: Ctx, job_id: str) -> None:
         if error:
             st.error(error)
         else:
-            st.rerun()
+            history = []
 
     for message in history:
         render_chat_message(message)
+    new_turn = st.container()  # above the input box, so the new question and answer appear in order
+    starters = st.empty()
     if not history:
-        st.pills("Try asking", CHAT_STARTERS, key="chat_starter", on_change=ask_starter)
+        starters.pills("Try asking", CHAT_STARTERS, key="chat_starter", on_change=ask_starter)
 
     question = st.chat_input("Ask about these papers…", key="chat_input", max_chars=2000)
     question = question or st.session_state.pop("chat_pending", None)
-    if question:
+    if not question:
+        return
+    starters.empty()
+    with new_turn:
         render_chat_message({"role": "user", "content": question})
-        with st.chat_message("assistant", avatar="📚"):
-            with st.spinner("Looking it up in the papers…"):
-                _, error = chat_call("POST", f"/research/{job_id}/chat", json={"message": question}, timeout=300)
+        answer = st.empty()
+        with answer.container(), st.chat_message("assistant", avatar="📚"), st.spinner("Looking it up in the papers…"):
+            reply, error = chat_call("POST", f"/research/{job_id}/chat", json={"message": question}, timeout=300)
+        with answer.container():
             if error:
-                st.error(error, icon=":material/error:")
-        if not error:
-            st.rerun()  # show the saved answer, with its lookups, from the history
+                with st.chat_message("assistant", avatar="📚"):
+                    st.error(error, icon=":material/error:")
+            else:
+                render_chat_message(reply)
 
 
 def results_view(job_id: str) -> None:
@@ -958,31 +1022,48 @@ def results_view(job_id: str) -> None:
         plan_tab(ctx)
     with tabs[7]:
         export_tab(ctx, job_id)
+    if (pid := st.session_state.pop("open_paper", None)) in ctx.number:
+        paper_dialog(ctx, pid)
 
 
-# ====================================================================== page
-jobs = sidebar()
-st.title("📚 AI Research Assistant")
-if "job" in st.query_params and "job_id" not in st.session_state:  # shareable links: ?job=<id>
-    st.session_state.job_id = st.query_params["job"]
-job_id = st.session_state.get("job_id")
-if not job_id:
-    landing(jobs)
-    st.stop()
-st.query_params["job"] = job_id
+# ====================================================================== page: research (the open job)
+def job_page() -> None:
+    job_id = st.session_state.get("job_id")
+    if not job_id:
+        st.info("No research is open. Start a new one, or open one from your history.", icon=":material/science:")
+        with st.container(horizontal=True):
+            st.page_link(NEW_PAGE, label="New research", icon=":material/add_circle:")
+            st.page_link(HISTORY_PAGE, label="History", icon=":material/history:")
+        return
+    st.query_params["job"] = job_id  # the address bar is now a shareable link to this job
 
-status = api("GET", f"/research/{job_id}")
-if status["status"] != "awaiting_approval":
-    st.session_state.pop(f"approved_{job_id}", None)
-if is_live(status):
-    live_progress(job_id)
-    st.stop()
+    status = api("GET", f"/research/{job_id}")
+    if status["status"] != "awaiting_approval":
+        st.session_state.pop(f"approved_{job_id}", None)
+    if is_live(status):
+        live_progress(job_id)
+        return
 
-job_header(status)
-render_progress(status)
-if status["status"] == "failed":
-    st.error(status.get("error") or "The job failed.")
-elif status["status"] == "awaiting_approval" and status.get("interrupt"):
-    approval_view(job_id, status["interrupt"])
-elif status["status"] == "done":
-    results_view(job_id)
+    job_header(status)
+    render_progress(status)
+    if status["status"] == "failed":
+        st.error(status.get("error") or "The job failed.")
+    elif status["status"] == "awaiting_approval" and status.get("interrupt"):
+        approval_view(job_id, status["interrupt"])
+    elif status["status"] == "done":
+        results_view(job_id)
+
+
+# ====================================================================== app
+if job := st.query_params.get("job"):  # a shareable link (?job=<id>) opens that job
+    st.session_state.job_id = job
+has_job = bool(st.session_state.get("job_id"))
+
+NEW_PAGE = st.Page(new_research_page, title="New research", icon=":material/add_circle:", default=True)
+JOB_PAGE = st.Page(job_page, title="Research", icon=":material/science:", url_path="research",
+                   visibility="visible" if has_job else "hidden")
+HISTORY_PAGE = st.Page(history_page, title="History", icon=":material/history:", url_path="history")
+page = st.navigation([NEW_PAGE, JOB_PAGE, HISTORY_PAGE], position="top")
+if page is NEW_PAGE and "job" in st.query_params:  # older links pointed at /?job=<id>
+    st.switch_page(JOB_PAGE, query_params={"job": st.query_params["job"]})
+page.run()

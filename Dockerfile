@@ -21,6 +21,7 @@ COPY src ./src
 RUN if [ "$INSTALL_EMBEDDINGS" = "true" ]; then pip install ".[rag,ui]"; else pip install ".[ui]"; fi
 
 COPY frontend ./frontend
+COPY .streamlit ./.streamlit
 
 # Optional: bake the embedding model into the image (otherwise it downloads on first use).
 ARG PRELOAD_EMBEDDINGS=false
