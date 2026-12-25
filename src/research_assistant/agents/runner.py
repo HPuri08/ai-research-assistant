@@ -5,14 +5,14 @@ from __future__ import annotations
 import json
 import shutil
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 from langgraph.types import Command
 
-from research_assistant.agents.chat import ask
+from research_assistant.agents.chat import ask, ask_stream
 from research_assistant.agents.graph import ResearchWorkflow
 from research_assistant.agents.llm import get_llm
 from research_assistant.agents.mcp_client import open_inmemory_tools, open_research_tools
@@ -42,6 +42,14 @@ async def ask_about_job(job_id: str, question: str, in_process: bool = False, ll
     """Answer a follow-up question about a finished job (see agents/chat.py)."""
     async with open_tools(in_process) as tools:
         return await ask(job_id, question, tools, llm or get_llm("main"), fast_llm or get_llm("fast"))
+
+
+async def stream_answer(job_id: str, question: str, in_process: bool = False, llm=None, fast_llm=None,
+                        voice: bool = False) -> AsyncIterator[dict]:
+    """Like ask_about_job, but yields the events of agents/chat.py's ask_stream."""
+    async with open_tools(in_process) as tools:
+        async for event in ask_stream(job_id, question, tools, llm or get_llm("main"), fast_llm or get_llm("fast"), voice):
+            yield event
 
 
 async def stream_until_pause(graph, payload: Any, thread_id: str, on_update: OnUpdate | None = None,

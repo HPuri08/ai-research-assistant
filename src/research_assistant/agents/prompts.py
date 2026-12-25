@@ -89,6 +89,15 @@ Sources are numbered [1]-[{n_sources}], exactly as in the review.
 - Some papers were analysed from the abstract only; say so when that limits the answer.
 - Be direct and concise. Use Markdown (lists, small tables, LaTeX in $...$) when it helps."""
 
+CHAT_VOICE = """
+
+VOICE MODE: the user is listening, and your answer is read aloud while you write it.
+- Start with the spoken answer: 2-3 short sentences that answer the question directly, as you would say them
+  to a colleague. Plain sentences only: no headings, lists, tables, LaTeX or quotes. Still cite sources as [n].
+- If more is worth showing (numbers, quotes, tables, equations), add it after a line "### Details". That part
+  is shown on screen but not read aloud. Leave it out when the spoken answer is complete.
+- The question was transcribed from speech, so a name may be misspelled. Read it as the closest term in the sources."""
+
 CHAT_SUMMARY = """Summarise the earlier part of a conversation between a user and a research assistant, as
 memory for the assistant. Keep: the questions asked, the key answers with their [n] citations and numbers,
 and anything the user said about their goals, constraints or preferences. Merge it with the existing

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Literal
 
 from dotenv import find_dotenv, load_dotenv
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Port for each MCP server when running over streamable HTTP.
@@ -57,6 +58,18 @@ class Settings(BaseSettings):
     """Host the servers bind to. Use 0.0.0.0 inside containers."""
     mcp_in_process: bool = False
     """Run the MCP servers inside the API process (simplest single-process demo)."""
+
+    # --- Voice input (local speech-to-text, needs the "voice" extra) ---
+    stt_model: str = "base"
+    """Whisper size: tiny, base, small, medium, large-v3. Bigger is more accurate, slower and needs more memory."""
+    stt_device: Literal["cpu", "cuda", "auto"] = "cpu"
+    stt_language: str = ""
+    """Language code such as 'en'. Empty = detect it from each recording."""
+
+    # --- Reading answers aloud (local text-to-speech, same extra) ---
+    tts_voice: str = "af_heart"
+    """A Kokoro voice. The first letter is the accent (a = American, b = British), the second f/m."""
+    tts_speed: float = Field(1.0, ge=0.5, le=2.0)
 
     # --- API ---
     max_concurrent_jobs: int = 2

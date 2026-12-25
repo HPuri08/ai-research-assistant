@@ -15,12 +15,16 @@ Dialogs
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
+import uuid
 from collections import Counter
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 
 import httpx
 import pandas as pd
@@ -139,6 +143,24 @@ def chat_call(method: str, path: str, **kwargs) -> tuple[dict | None, str | None
             detail = "This API version has no chat endpoint yet. Restart `ra-api` to load it."
         return None, str(detail)[:1500]
     return resp.json(), None
+
+
+def voice_chat(job_id: str, question: str) -> Iterator[dict]:
+    """Events of a voice-mode answer as they arrive. Problems come as an "error" event."""
+    try:
+        with httpx.stream("POST", f"{API_URL}/research/{job_id}/chat/voice", json={"message": question}, timeout=300) as resp:
+            if resp.status_code >= 400:
+                resp.read()
+                detail = resp.json().get("detail") if "json" in resp.headers.get("content-type", "") else resp.text
+                yield {"type": "error", "detail": str(detail)[:1500]}
+                return
+            for line in resp.iter_lines():
+                if line:
+                    yield json.loads(line)
+    except httpx.TimeoutException:
+        yield {"type": "error", "detail": "The answer took too long. Try a narrower question."}
+    except httpx.TransportError:
+        yield {"type": "error", "detail": f"The connection to the backend API at `{API_URL}` was lost. Is `ra-api` running?"}
 
 
 def list_jobs() -> list[dict] | None:
@@ -932,19 +954,158 @@ def step_label(step: dict) -> str:
     return " ".join(parts)
 
 
-def render_chat_message(message: dict) -> None:
+speaker_button = st.components.v2.component(
+    "speaker_button",
+    html="""<button type="button" aria-label="Read this answer aloud">
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true">
+      <path class="speak" d="M3 9v6h4l5 5V4L7 9H3Zm13.5 3A4.5 4.5 0 0 0 14 7.97v8.05A4.5 4.5 0 0 0 16.5 12ZM14
+      3.23v2.06a7 7 0 0 1 0 13.42v2.06a9 9 0 0 0 0-17.54Z"/><path class="stop" d="M6 6h12v12H6z"/></svg>
+      <span>Listen</span></button>""",
+    css="""button { display: inline-flex; align-items: center; gap: .4rem; padding: .25rem .5rem; margin-left: -.5rem; border: 0;
+               cursor: pointer; border-radius: var(--st-button-radius); background: transparent; color: var(--st-text-color);
+               font: inherit; font-size: .85rem; opacity: .7; }
+           button:hover, button:focus-visible { opacity: 1; background: var(--st-border-color); }
+           button.active { opacity: 1; color: var(--st-primary-color); }
+           .stop, .active .speak { display: none; } .active .stop { display: inline; }
+           .loading { animation: pulse 1.2s ease-in-out infinite; } @keyframes pulse { 50% { opacity: .45; } }""",
+    js=Path(__file__).with_name("speaker_button.js").read_text(encoding="utf-8"),
+)
+
+
+voice_part = st.components.v2.component(
+    "voice_part",
+    html='<button type="button">■ Stop speaking</button>',
+    css="""button { display: none; padding: .25rem .6rem; border: 0; cursor: pointer; font: inherit; font-size: .85rem;
+               border-radius: var(--st-button-radius); background: transparent; color: var(--st-primary-color); }
+           button:hover, button:focus-visible { background: var(--st-border-color); }
+           button.playing { display: inline-block; }""",
+    js=Path(__file__).with_name("voice_parts.js").read_text(encoding="utf-8"),
+)
+
+
+def fetch_speech(key: str, text: str) -> None:
+    """The speaker button asked for the next part of the answer: get it from the API for the coming run."""
+    if want := st.session_state[key].get("want"):
+        data, error = chat_call("POST", "/speech", json={"text": text, "part": want["part"]}, timeout=600)
+        st.session_state[f"{key}_data"] = {"request": want["request"], "error": error, **(data or {})}
+
+
+@st.fragment
+def speaker(key: str, text: str) -> None:
+    """Reads an answer aloud. A fragment, so fetching the next part doesn't redraw the chat."""
+    data = st.session_state.get(f"{key}_data")
+    speaker_button(key=key, data=data, on_want_change=lambda: fetch_speech(key, text))
+    if data and data["error"]:
+        st.error(data["error"], icon=":material/volume_off:")
+
+
+def render_chat_message(message: dict, speaker_key: str | None = None) -> None:
     with st.chat_message(message["role"], avatar="🧑" if message["role"] == "user" else "📚"):
         st.markdown(message["content"])
         if steps := message.get("steps"):
             with st.expander(f"{len(steps)} lookup{'s' if len(steps) != 1 else ''} in the papers",
                              icon=":material/manage_search:"):
                 st.markdown("\n".join(f"- {step_label(s)}" for s in steps))
+        if speaker_key and message["role"] == "assistant":
+            speaker(speaker_key, message["content"])
 
 
 def ask_starter() -> None:
     if choice := st.session_state.get("chat_starter"):
         st.session_state.chat_pending = choice
     st.session_state.chat_starter = None
+
+
+# Streamlit's own recorders need a click to stop, so the mic is a small component that also detects silence.
+mic_button = st.components.v2.component(
+    "mic_button",
+    html="""<button type="button" title="Ask by voice" aria-label="Ask by voice" aria-pressed="false">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true"><path d="M12 14a3 3 0 0 0
+      3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11Z"/></svg>
+      </button>""",
+    css="""button { display: grid; place-items: center; width: 2rem; height: 2rem; padding: 0; border: 0; cursor: pointer;
+               border-radius: var(--st-button-radius); background: transparent; color: var(--st-text-color); opacity: .7; }
+           button:hover, button:focus-visible { opacity: 1; background: var(--st-border-color); }
+           button.recording { opacity: 1; color: #fff; background: #dc2626;
+                              box-shadow: 0 0 0 calc(var(--level, 0) * 8px) rgb(220 38 38 / .35); }""",
+    js=Path(__file__).with_name("mic_button.js").read_text(encoding="utf-8"),
+)
+# Places the mic inside the chat box, left of the send button, and keeps the text and character counter clear of it.
+ASK_BOX_CSS = """<style>
+.st-key-ask_box { position: relative; }
+.st-key-voice_parts { gap: 0; }
+.st-key-ask_mic { position: absolute; right: 3.3rem; bottom: .83rem; width: 2rem; z-index: 1; }
+.st-key-ask_box [data-testid="stChatInput"] textarea { padding-right: 2.5rem; }
+.st-key-ask_box [data-testid="InputInstructions"] { margin-right: 2.4rem; }
+</style>"""
+MIC_PROBLEMS = {
+    "blocked": "The browser blocked the microphone. Allow it for this page in the address bar, then try again.",
+    "no_mic": "No microphone could be opened. Check that one is connected and not in use by another app.",
+    "insecure": "Browsers only allow the microphone on `localhost` or over HTTPS.",
+    "no_speech": "No speech was heard. Check your microphone and try again.",
+    "failed": "The recording could not be processed. Please try again.",
+}
+
+
+def warm_up_voice() -> None:
+    """Voice mode was switched on: load the models now, so the first question doesn't wait for them."""
+    if st.session_state.voice_mode:
+        _, st.session_state.voice_problem = chat_call("POST", "/voice/warmup", timeout=10)
+
+
+def answer_aloud(job_id: str, question: str, answer, speaker_key: str) -> None:
+    """Voice mode: show the answer as it is written and play its speech as it is generated."""
+    with answer.container(), st.chat_message("assistant", avatar="📚"):
+        status, body = st.empty(), st.empty()
+    status.caption("Thinking…")
+    parts = st.container(key="voice_parts")
+    turn, n_parts, text = uuid.uuid4().hex, 0, ""
+    for event in voice_chat(job_id, question):
+        match event["type"]:
+            case "step":
+                status.caption(f"{step_label(event)}…")
+            case "text":
+                text += event["delta"]
+                body.markdown(text)
+            case "reset":
+                text = ""
+                body.empty()
+            case "audio":
+                with parts:
+                    voice_part(key=f"voice_{turn}_{n_parts}", data={"turn": turn, "index": n_parts, "audio": event["audio"]})
+                n_parts += 1
+            case "done":
+                with answer.container():
+                    render_chat_message(event["message"], speaker_key)
+            case "speech_error":
+                parts.warning(f"The answer can't be read aloud. {event['detail']}", icon=":material/volume_off:")
+            case "error":
+                with answer.container(), st.chat_message("assistant", avatar="📚"):
+                    st.error(event["detail"], icon=":material/error:")
+
+
+def voice_input(job_id: str, status) -> str | None:
+    """The mic in the chat box. Voice mode sends the question at once: it is returned. Otherwise the transcript
+    is put in the box, where it can be corrected before sending.
+    Must run before the chat box is drawn: a widget's value can't be set afterwards."""
+    with st.container(key="ask_mic"):
+        mic = mic_button(key="mic", on_audio_change=lambda: None, on_problem_change=lambda: None)
+    if mic.problem:
+        status.warning(MIC_PROBLEMS.get(mic.problem, MIC_PROBLEMS["failed"]), icon=":material/mic_off:")
+    if not mic.audio:
+        return None
+    with status, st.spinner("Transcribing… (the first time also downloads the speech model)"):
+        data, error = chat_call("POST", f"/research/{job_id}/transcribe", content=base64.b64decode(mic.audio),
+                                headers={"Content-Type": "audio/wav"}, timeout=600)
+    if error:
+        status.error(error, icon=":material/error:")
+    elif not data["text"]:
+        status.warning(MIC_PROBLEMS["no_speech"], icon=":material/mic_off:")
+    elif st.session_state.get("voice_mode"):
+        return data["text"]
+    else:
+        st.session_state.chat_input = data["text"]
+    return None
 
 
 @st.fragment
@@ -972,21 +1133,34 @@ def ask_tab(ctx: Ctx, job_id: str) -> None:
         else:
             history = []
 
-    for message in history:
-        render_chat_message(message)
+    for i, message in enumerate(history):
+        render_chat_message(message, f"speaker_{job_id}_{i}")
     new_turn = st.container()  # above the input box, so the new question and answer appear in order
     starters = st.empty()
     if not history:
         starters.pills("Try asking", CHAT_STARTERS, key="chat_starter", on_change=ask_starter)
 
-    question = st.chat_input("Ask about these papers…", key="chat_input", max_chars=2000)
-    question = question or st.session_state.pop("chat_pending", None)
+    st.html(ASK_BOX_CSS)
+    st.toggle("Voice mode", key="voice_mode", on_change=warm_up_voice,
+              help="Spoken questions are sent as soon as you stop speaking, and answers are read aloud while they are "
+                   "written. Answers are shorter, with any details shown on screen.")
+    voice_status = st.container()
+    if st.session_state.get("voice_mode") and (problem := st.session_state.get("voice_problem")):
+        voice_status.error(problem, icon=":material/error:")
+    with st.container(key="ask_box"):
+        spoken = voice_input(job_id, voice_status)
+        question = st.chat_input("Ask about these papers…", key="chat_input", max_chars=2000)
+    question = spoken or question or st.session_state.pop("chat_pending", None)
     if not question:
         return
     starters.empty()
     with new_turn:
         render_chat_message({"role": "user", "content": question})
         answer = st.empty()
+        speaker_key = f"speaker_{job_id}_{len(history) + 1}"  # its place in the saved history
+        if st.session_state.get("voice_mode"):
+            answer_aloud(job_id, question, answer, speaker_key)
+            return
         with answer.container(), st.chat_message("assistant", avatar="📚"), st.spinner("Looking it up in the papers…"):
             reply, error = chat_call("POST", f"/research/{job_id}/chat", json={"message": question}, timeout=300)
         with answer.container():
@@ -994,7 +1168,7 @@ def ask_tab(ctx: Ctx, job_id: str) -> None:
                 with st.chat_message("assistant", avatar="📚"):
                     st.error(error, icon=":material/error:")
             else:
-                render_chat_message(reply)
+                render_chat_message(reply, speaker_key)
 
 
 def results_view(job_id: str) -> None:

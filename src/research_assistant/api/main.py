@@ -7,38 +7,49 @@ GET  /research/{id}/result     full JSON result
 GET  /research/{id}/review.md  review as Markdown     GET /research/{id}/references.bib
 GET  /research/{id}/chat       follow-up chat history
 POST /research/{id}/chat       ask a follow-up question about a finished job
+POST /research/{id}/chat/voice the same for voice mode: streams the answer and its speech
 DELETE /research/{id}/chat     clear the chat
+POST /research/{id}/transcribe audio of a spoken question (request body) -> {text}
+POST /voice/warmup             load the voice models in the background
+POST /speech                   one part of an answer, read aloud -> {audio, parts}
 GET  /plots/{filename}         generated figures
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
+import contextlib
 import json
 import logging
 import re
+import threading
 import traceback
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
+from research_assistant import speech, voice, voice_mode
 from research_assistant.agents.chat import clear_chat, load_chat
 from research_assistant.agents.runner import (
     ask_about_job,
     initial_state,
     new_job_id,
+    open_tools,
     research_session,
     resume,
     save_outputs,
+    stream_answer,
     stream_until_pause,
 )
 from research_assistant.config import get_settings
 from research_assistant.errors import config_summary, describe_error
 
 log = logging.getLogger(__name__)
+MAX_AUDIO_BYTES = 10_000_000  # about 5 minutes of the 16 kHz mono WAV the UI records
 app = FastAPI(title="AI Research Assistant", version="0.1.0")
 
 
@@ -53,8 +64,16 @@ class ApprovalRequest(BaseModel):
     paper_ids: list[str] = Field(default_factory=list, description="Papers to analyse; empty = approve as proposed")
 
 
+MAX_QUESTION_CHARS = 2000
+
+
 class ChatRequest(BaseModel):
-    message: str = Field(min_length=2, max_length=2000)
+    message: str = Field(min_length=2, max_length=MAX_QUESTION_CHARS)
+
+
+class SpeechRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=50_000, description="A chat answer in Markdown")
+    part: int = Field(0, ge=0)
 
 
 @dataclass
@@ -230,11 +249,82 @@ async def chat(job_id: str, body: ChatRequest) -> dict:
             raise HTTPException(502, describe_error(exc)) from exc
 
 
+@app.post("/research/{job_id}/chat/voice")
+async def voice_chat(job_id: str, body: ChatRequest) -> StreamingResponse:
+    """Answer a spoken question. Streams one JSON event per line (see agents/chat.py and voice_mode.py)."""
+    _job_file(job_id, "result.json")
+    lock = _chat_locks.setdefault(job_id, asyncio.Lock())
+    if lock.locked():
+        raise HTTPException(409, "Still answering the previous question for this job")
+
+    async def lines():
+        async with lock:
+            events = stream_answer(job_id, body.message, in_process=get_settings().mcp_in_process, voice=True)
+            async with contextlib.aclosing(voice_mode.with_speech(events)) as spoken:
+                async for event in spoken:
+                    yield json.dumps(event, ensure_ascii=False) + "\n"
+
+    return StreamingResponse(lines(), media_type="application/x-ndjson")
+
+
+@app.post("/voice/warmup", status_code=202)
+async def warm_up_voice() -> dict:
+    """Called when voice mode is switched on. The models load in the background."""
+    if voice_mode.missing_packages():
+        raise HTTPException(503, 'Voice mode is not installed. Run pip install -e ".[voice]" and restart ra-api.')
+    threading.Thread(target=voice_mode.warm_up, daemon=True).start()
+    if get_settings().mcp_in_process:
+        async with open_tools(in_process=True):  # the first use loads the paper tools
+            pass
+    return {"status": "loading"}
+
+
 @app.delete("/research/{job_id}/chat")
 async def delete_chat(job_id: str) -> dict:
     _job_file(job_id, "result.json")
     clear_chat(job_id)
     return {"cleared": True}
+
+
+@app.post("/research/{job_id}/transcribe")
+async def transcribe(job_id: str, request: Request) -> dict:
+    """Turn a recorded question into text. It is not sent to the agent, so the user can correct it first."""
+    result = json.loads(_job_file(job_id, "result.json").read_text(encoding="utf-8"))
+    audio = bytearray()
+    async for chunk in request.stream():
+        audio += chunk
+        if len(audio) > MAX_AUDIO_BYTES:
+            raise HTTPException(413, "The recording is too long. Keep it under 5 minutes.")
+    if not audio:
+        raise HTTPException(400, "The recording is empty")
+    titles = [p["title"] for p in result.get("selected") or []]
+    try:
+        text = await asyncio.to_thread(voice.transcribe, bytes(audio), titles)
+    except voice.VoiceUnavailable as exc:
+        raise HTTPException(503, str(exc)) from exc
+    except voice.BadAudio as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:
+        log.error("transcription failed: %s", traceback.format_exc())
+        raise HTTPException(500, f"Speech-to-text failed. {describe_error(exc)}") from exc
+    return {"text": text[:MAX_QUESTION_CHARS]}
+
+
+@app.post("/speech")
+async def speak(body: SpeechRequest) -> dict:
+    """Read one part of an answer aloud. `audio` is a base64 WAV; `parts` is how many parts the answer has."""
+    parts = speech.speakable(body.text)
+    if body.part >= len(parts):
+        raise HTTPException(400, "There is nothing to read aloud in this answer" if not parts else "No such part")
+    settings = get_settings()
+    try:
+        audio = await asyncio.to_thread(speech.synthesize, parts[body.part], settings.tts_voice, settings.tts_speed)
+    except voice.VoiceUnavailable as exc:
+        raise HTTPException(503, str(exc)) from exc
+    except Exception as exc:
+        log.error("text-to-speech failed: %s", traceback.format_exc())
+        raise HTTPException(500, f"Reading aloud failed. {describe_error(exc)}") from exc
+    return {"audio": base64.b64encode(audio).decode(), "parts": len(parts)}
 
 
 @app.get("/plots/{filename}")

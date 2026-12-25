@@ -1,7 +1,7 @@
 .PHONY: install servers api ui demo test lint docker inspector eval
 
 install:            ## install with all extras
-	pip install -e ".[rag,ui,dev]"
+	pip install -e ".[rag,ui,voice,dev]"
 
 servers:            ## run all 6 MCP servers on ports 8101-8106
 	ra-servers

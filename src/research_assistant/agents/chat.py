@@ -11,6 +11,7 @@ a running summary, so a conversation can go on far longer than one context windo
 from __future__ import annotations
 
 import json
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -186,27 +187,64 @@ async def _compact_history(chat: dict, fast_llm: BaseChatModel) -> None:
 async def ask(job_id: str, question: str, tools: ResearchTools, llm: BaseChatModel,
               fast_llm: BaseChatModel | None = None) -> dict:
     """Answer one follow-up question, save both turns, and return the assistant's message."""
+    reply: dict = {}
+    async for event in ask_stream(job_id, question, tools, llm, fast_llm):
+        if event["type"] == "done":
+            reply = event["message"]
+    return reply
+
+
+async def ask_stream(job_id: str, question: str, tools: ResearchTools, llm: BaseChatModel,
+                     fast_llm: BaseChatModel | None = None, voice: bool = False) -> AsyncIterator[dict]:
+    """Like ask(), but reports progress as it happens:
+
+    {"type": "step", "tool", "args"}   a lookup starts
+    {"type": "text", "delta"}          the next piece of the answer
+    {"type": "reset"}                  the text so far was only a remark before a lookup: discard it
+    {"type": "done", "message"}        the saved assistant message
+    """
     result = load_result(job_id)
     chat = load_chat(job_id)
     await _compact_history(chat, fast_llm or llm)
 
     system = prompts.CHAT.format(n_sources=len(result.get("selected") or [])) + "\n\n" + job_context(result)
+    if voice:
+        system += prompts.CHAT_VOICE
     if chat["summary"]:
         system += f"\n\nSUMMARY OF THE EARLIER CONVERSATION:\n{chat['summary']}"
     agent = create_agent(llm, make_tools(tools, result), system_prompt=system, name="chat")
     history = _as_messages(chat["messages"][chat["summarized"]:])
 
     steps: list[dict[str, Any]] = []
+    answer = ""
     try:
-        out = await agent.ainvoke({"messages": [*history, HumanMessage(question)]}, config={"recursion_limit": 16})
-        new = out["messages"][len(history) + 1:]
-        answer = message_text(new[-1]).strip() or "I could not produce an answer."
-        steps = [{"tool": c["name"], "args": c["args"]} for m in new if isinstance(m, AIMessage) for c in m.tool_calls]
+        written = False
+        async for mode, data in agent.astream({"messages": [*history, HumanMessage(question)]},
+                                              config={"recursion_limit": 16}, stream_mode=["messages", "updates"]):
+            if mode == "messages":  # pieces of a message, as the model writes it
+                piece = data[0]
+                if isinstance(piece, AIMessage) and (delta := message_text(piece)):
+                    written = True
+                    yield {"type": "text", "delta": delta}
+                continue
+            for update in data.values():  # finished messages
+                for m in (update or {}).get("messages", []):
+                    if not isinstance(m, AIMessage):
+                        continue
+                    answer = message_text(m).strip()
+                    if m.tool_calls and written:
+                        written = False
+                        yield {"type": "reset"}
+                    for call in m.tool_calls:
+                        steps.append({"tool": call["name"], "args": call["args"]})
+                        yield {"type": "step", **steps[-1]}
+        answer = answer or "I could not produce an answer."
     except GraphRecursionError:
+        steps = []
         answer = ("I needed too many lookups to answer that. Try a narrower question, e.g. about one paper "
                   "or one aspect.")
 
     reply = {"role": "assistant", "content": answer, "ts": _now(), "steps": steps}
     chat["messages"] += [{"role": "user", "content": question, "ts": _now()}, reply]
     save_chat(job_id, chat)
-    return reply
+    yield {"type": "done", "message": reply}

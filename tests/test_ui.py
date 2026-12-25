@@ -1,10 +1,14 @@
 """Streamlit UI: guidance when the API is down, plus the progress, approval and results screens (API mocked)."""
 
+import base64
 import io
+import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import respx
+import streamlit as st
 from httpx import Response
 from PIL import Image
 from streamlit.testing.v1 import AppTest
@@ -289,3 +293,123 @@ def test_ui_ask_error_does_not_break_other_tabs(api):
     assert not at.exception
     assert any("API key was rejected" in e.value for e in at.error)
     assert len(at.tabs) == 8 and len(at.get("download_button")) == 3  # later tabs still rendered
+
+
+@pytest.fixture
+def mic(monkeypatch):
+    """Stands in for the browser's mic button. Like the real one, each value is delivered to one run only."""
+    pending = {}
+
+    def mount(**kwargs):
+        return SimpleNamespace(audio=pending.pop("audio", None), problem=pending.pop("problem", None))
+
+    monkeypatch.setattr("streamlit.components.v2.component",
+                        lambda name, **kwargs: mount if name == "mic_button" else lambda **kwargs: None)
+    return pending
+
+
+def test_ui_voice_question_is_transcribed_into_the_chat_box(api, mic):
+    done_job(api)
+    stt = api.post(f"/research/{JOB}/transcribe").mock(
+        return_value=Response(200, json={"text": "What rank does Laura use?"}))
+    ask = api.post(f"/research/{JOB}/chat").mock(
+        return_value=Response(200, json={"role": "assistant", "content": "r = 8 [1].", "steps": []}))
+    at = open_job()
+    mic["audio"] = base64.b64encode(b"RIFF").decode()
+    at.run()
+    assert not at.exception
+    assert stt.call_count == 1 and stt.calls.last.request.content == b"RIFF"
+    assert at.chat_input(key="chat_input").proto.value == "What rank does Laura use?"
+    assert not ask.called  # waits for the user to check it
+
+    at.chat_input(key="chat_input").set_value("What rank does LoRA use?").run()
+    assert not at.exception
+    assert ask.calls.last.request.content == b'{"message":"What rank does LoRA use?"}'
+    assert stt.call_count == 1
+
+
+@pytest.mark.parametrize("sent, response, shown", [
+    ({"audio": "UklGRg=="}, Response(503, json={"detail": "Voice input is not installed."}), "Voice input is not installed"),
+    ({"audio": "UklGRg=="}, Response(200, json={"text": ""}), "No speech was heard"),
+    ({"problem": "blocked"}, None, "blocked the microphone"),
+])
+def test_ui_voice_problems_leave_the_chat_usable(api, mic, sent, response, shown):
+    done_job(api)
+    stt = api.post(f"/research/{JOB}/transcribe").mock(return_value=response)
+    at = open_job()
+    mic.update(sent)
+    at.run()
+    assert not at.exception
+    assert any(shown in e.value for e in [*at.error, *at.warning])
+    assert stt.called == ("audio" in sent)
+    assert at.chat_input(key="chat_input") and len(at.tabs) == 8
+
+
+def test_ui_reads_an_answer_aloud(api, monkeypatch):
+    done_job(api)
+    history = [{"role": "user", "content": "Rank?", "ts": "t"}, {"role": "assistant", "content": "Rank 8 [1].", "ts": "t"}]
+    api.get(f"/research/{JOB}/chat").mock(return_value=Response(200, json={"messages": history}))
+    speech = api.post("/speech").mock(side_effect=[
+        Response(200, json={"audio": "UklGRg==", "parts": 1}), Response(503, json={"detail": "Reading aloud is not installed."})])
+    wants, shown = [], []
+
+    def mount(key, data, on_want_change):  # the browser side: its trigger's callback runs before the script
+        shown.append((key, data))
+        if wants:
+            st.session_state[key] = {"want": wants.pop()}
+            on_want_change()
+            del st.session_state[key]
+
+    monkeypatch.setattr("streamlit.components.v2.component",
+                        lambda name, **kwargs: mount if name == "speaker_button"
+                        else lambda **kwargs: SimpleNamespace(audio=None, problem=None))
+    at = open_job()
+    assert shown == [(f"speaker_{JOB}_1", None)]  # only the answer gets a button
+    wants.append({"part": 0, "request": "r1"})
+    at.run()
+    at.run()
+    assert not at.exception and not at.error
+    assert speech.calls.last.request.content == b'{"text":"Rank 8 [1].","part":0}'
+    assert shown[-1][1] == {"request": "r1", "error": None, "audio": "UklGRg==", "parts": 1}
+
+    wants.append({"part": 0, "request": "r2"})
+    at.run()
+    at.run()
+    assert any("Reading aloud is not installed" in e.value for e in at.error)
+    assert at.chat_input(key="chat_input") and len(at.tabs) == 8
+
+
+def test_ui_voice_mode_sends_and_speaks_at_once(api, monkeypatch):
+    done_job(api)
+    pending, parts = {}, []
+
+    def component(name, **kwargs):
+        if name == "mic_button":
+            return lambda **kw: SimpleNamespace(audio=pending.pop("audio", None), problem=None)
+        return (lambda key, data: parts.append(data)) if name == "voice_part" else (lambda **kw: None)
+
+    monkeypatch.setattr("streamlit.components.v2.component", component)
+    warm = api.post("/voice/warmup").mock(return_value=Response(202, json={"status": "loading"}))
+    api.post(f"/research/{JOB}/transcribe").mock(return_value=Response(200, json={"text": "What rank?"}))
+    reply = {"role": "assistant", "content": "Rank 8 [1].", "steps": [], "ts": "t"}
+    events = [{"type": "step", "tool": "get_equations", "args": {"source": 1}}, {"type": "audio", "audio": "AAA="},
+              {"type": "text", "delta": "Hm."}, {"type": "reset"}, {"type": "text", "delta": "Rank 8 [1]."},
+              {"type": "done", "message": reply}, {"type": "audio", "audio": "BBB="}]
+    ask = api.post(f"/research/{JOB}/chat/voice").mock(
+        return_value=Response(200, text="".join(json.dumps(e) + "\n" for e in events)))
+    at = open_job()
+    assert not warm.called
+    at.toggle(key="voice_mode").set_value(True).run()
+    assert warm.called
+    pending["audio"] = "UklGRg=="
+    at.run()
+    assert not at.exception and not at.error
+    assert ask.calls.last.request.content == b'{"message":"What rank?"}'  # sent without pressing Enter
+    assert [(p["index"], p["audio"]) for p in parts] == [(0, "AAA="), (1, "BBB=")]
+    assert parts[0]["turn"] == parts[1]["turn"]
+    assert [m.name for m in at.chat_message] == ["user", "assistant"]
+    assert any(md.value == "Rank 8 [1]." for md in at.markdown) and not any("Hm." in md.value for md in at.markdown)
+
+    ask.mock(return_value=Response(409, json={"detail": "Still answering the previous question"}))
+    at.chat_input(key="chat_input").set_value("And now?").run()
+    assert any("Still answering" in e.value for e in at.error)

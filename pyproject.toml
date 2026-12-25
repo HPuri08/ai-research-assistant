@@ -30,7 +30,8 @@ dependencies = [
 
 [project.optional-dependencies]
 rag = ["sentence-transformers>=3.0"]  # real embeddings; without it set EMBEDDING_BACKEND=hash
-ui = ["streamlit>=1.38", "pandas>=2.0"]
+ui = ["streamlit>=1.67", "pandas>=2.0"]
+voice = ["faster-whisper>=1.2", "kokoro-onnx>=0.6"]  # local speech-to-text and text-to-speech for the Ask tab
 openai = ["langchain-openai>=1.0"]
 ollama = ["langchain-ollama>=1.0"]
 dev = ["pytest>=8", "pytest-asyncio>=0.23", "respx>=0.21", "ruff>=0.6", "langchain-openai>=1.0"]

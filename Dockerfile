@@ -18,7 +18,7 @@ RUN if [ "$INSTALL_EMBEDDINGS" = "true" ]; then \
 
 COPY pyproject.toml README.md ./
 COPY src ./src
-RUN if [ "$INSTALL_EMBEDDINGS" = "true" ]; then pip install ".[rag,ui]"; else pip install ".[ui]"; fi
+RUN if [ "$INSTALL_EMBEDDINGS" = "true" ]; then pip install ".[rag,ui,voice]"; else pip install ".[ui,voice]"; fi
 
 COPY frontend ./frontend
 COPY .streamlit ./.streamlit

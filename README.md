@@ -97,7 +97,7 @@ Requirements: Python 3.11+, an LLM API key (Anthropic by default; OpenAI or loca
 ```bash
 git clone <your-repo-url> && cd ai-research-assistant
 python -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
-pip install -e ".[rag,ui,dev]"
+pip install -e ".[rag,ui,voice,dev]"
 cp .env.example .env          # Windows: copy .env.example .env  — then add ANTHROPIC_API_KEY
 ```
 
@@ -145,7 +145,7 @@ docker compose up --build       # UI http://localhost:8501 · API http://localho
 | Tab | What's there |
 |---|---|
 | 📝 Review | The cited review with figures. Read it whole, one section at a time, or *by source* (every passage citing a chosen paper). |
-| 💬 Ask | Follow-up chat. Answers are looked up in the papers' full text and list the lookups they made. Saved with the job. |
+| 💬 Ask | Follow-up chat. Answers are looked up in the papers' full text and list the lookups they made. Saved with the job. Type, or click the mic in the chat box and speak: the question is transcribed locally and put in the box so you can correct it before sending. **Listen** under an answer reads it aloud, and **Voice mode** makes it a spoken conversation. |
 | 📄 Papers | Click a paper for its analysis: method, equations, extracted results with a ✅/⚠️ evidence check, links to paper, PDF and code. |
 | 📊 Compare | Methodology matrix, approach families, shared benchmarks, an interactive chart per benchmark, all extracted numbers. |
 | 🐙 Code | Official repositories and reproducibility scores, with the GitHub agent's reasoning. |
@@ -154,6 +154,32 @@ docker compose up --build       # UI http://localhost:8501 · API http://localho
 | ⬇️ Export | Markdown review, BibTeX and full JSON, with copy buttons. |
 
 Every job is saved under `data/jobs/<id>/` and stays in the sidebar history after restarts.
+
+### Voice
+
+**Asking.**
+Click the mic in the Ask tab's chat box and speak. Recording stops about 2 seconds after you stop speaking (or when
+you click the mic again).
+
+Voice questions are transcribed on the machine running `ra-api` by [faster-whisper](https://github.com/SYSTRAN/faster-whisper);
+recordings are not sent to a third party. It is the optional `voice` extra (`pip install -e ".[voice]"`). The first
+recording downloads the model. The titles of the review's papers are given to the model as a spelling hint. Settings
+in `.env`: `STT_MODEL` (default `base`; `small` is more accurate but slower), `STT_LANGUAGE` (default: detected) and
+`STT_DEVICE` (`cpu` or `cuda`).
+
+**Voice mode.** The switch above the chat box makes this a conversation: your question is sent as soon as you stop
+speaking, and the answer is read aloud *while it is being written*. The agent answers in 2-3 spoken sentences and puts
+numbers, tables and quotes under a "Details" heading, which is shown but not read. The models load when you switch it
+on. To respond faster, set `STT_LANGUAGE=en` (skips language detection, about 1 s per question). If the computer is
+busy, generating speech can be slower than speaking, which you hear as longer pauses between sentences.
+
+**Listening.** *Listen* under an answer reads it aloud with [Kokoro](https://github.com/thewh1teagle/kokoro-onnx), also
+on the `ra-api` machine. The first use downloads the voice (about 120 MB, to `data/models/`). Speech is generated in
+short parts, so it starts after a few seconds however long the answer is. Tables, code and equations are announced
+instead of read. Settings: `TTS_VOICE` (default `af_heart`; `b…` voices are British) and `TTS_SPEED`. The voices used
+here speak English.
+
+Browsers only allow the microphone on `localhost` or over HTTPS.
 
 ### Use the MCP servers from Claude Desktop
 
@@ -185,6 +211,8 @@ Add the other four the same way. Then choose the `literature_review` prompt in C
 | "This job is not known to the API" | The API restarted while the job was running (in-progress jobs live in memory). Finished jobs are saved and still load. |
 | Warnings like `semantic_scholar: HTTP 429` or `arxiv: HTTP 429` | The source refused the search (rate limit), so the review was built from the other source only. For Semantic Scholar, add `SEMANTIC_SCHOLAR_API_KEY` (see Quick start). arXiv has no keys; its limit resets after a few minutes. For GitHub errors in code checks, add `GITHUB_TOKEN`. |
 | `ra-api` / `ra-servers` not found | The venv isn't active in that terminal, or you didn't run `pip install -e .`. |
+| Ask tab: "Voice input is not installed" or "Reading aloud is not installed" | Run `pip install -e ".[voice]"` in the environment that runs `ra-api`, then restart it. |
+| Ask tab: recording or *Listen* fails with "Not Found" | `ra-api` was started before the feature existed. Restart it. |
 | Ask tab: "This API version has no chat endpoint yet" | `ra-api` was started before the chat feature existed. Restart it. |
 
 ---
@@ -192,12 +220,15 @@ Add the other four the same way. Then choose the `literature_review` prompt in C
 ## Testing and evaluation
 
 ```bash
-pytest -q        # 51 tests, ~75 s, no network or API keys needed
+pytest -q        # 88 tests, all passing, ~2 min, no network or API keys needed
 ```
 
 * **MCP servers** are tested through a real MCP client session against recorded API responses (arXiv Atom XML, Semantic Scholar, GitHub), a generated PDF and a LaTeX source bundle.
 * **The whole multi-agent graph** runs end-to-end with a scripted chat model. That covers the Researcher agent's real tool calls, a hallucinated paper id being dropped, the human-approval interrupt, an invented evidence quote being caught, an invalid citation `[7]` triggering exactly one rewrite, and a paper's own reference number `[23]` (copied into the comparison table) *not* triggering one.
 * **Follow-up chat:** full-text lookups by source number, invalid source numbers, paper reference numbers in passages, history saved and summarised, the lookup limit, and the chat API endpoints.
+* **Voice input:** the transcription endpoint and its errors, with a fake speech model; the transcript must land in the chat box unsent.
+* **Reading aloud:** Markdown to speakable text, splitting, the endpoint, the verified model download and the Listen button, with a fake voice.
+* **Voice mode:** speech starts before the answer is finished, details stay silent, and a broken voice or a listener who leaves doesn't break the chat.
 * **Transport:** all six servers start over streamable HTTP and are reached through `langchain-mcp-adapters`.
 * **API:** full job lifecycle (start → approval pause → approve → results/BibTeX/plots), finished jobs surviving an API restart, plus path-traversal checks.
 * **UI and Windows:** the Streamlit progress, approval, results and Ask screens are driven against a mocked API (including a failing answer that must not break the other tabs). The app shows guidance instead of crashing when the API is down, and storage is tested under a non-UTF-8 system encoding (as on Windows).
@@ -216,8 +247,11 @@ python evals/run_evals.py --in-process
 | repo accuracy | official repo correctly identified |
 | tokens, seconds | cost and latency per review |
 
-<!-- Paste your results table here after running the evals, e.g. -->
-<!-- | question | cand. recall | sel. recall | grounding | citations valid | repo acc. | tokens | s | -->
+Results for the efficient-attention question (best of two runs, 2026-11-30, `--max-papers 6`):
+
+| question | cand. recall | sel. recall | grounding | citations valid | citation coverage | repo acc. | tokens | s |
+|---|---|---|---|---|---|---|---|---|
+| efficient-attention | 0.33 | 0.33 | 0.978 | ✅ | 1.0 | 1.0 | 102,437 | 321 |
 
 ---
 
@@ -231,8 +265,11 @@ src/research_assistant/
   mcp_servers/    the 6 MCP servers + run_all
   agents/         LangGraph workflow, follow-up chat agent, prompts, schemas, MCP client, runner
   api/            FastAPI backend
+  voice.py        local speech-to-text for the Ask tab
+  voice_mode.py   speaks an answer while the agent is still writing it
+  speech.py       local text-to-speech: Markdown to speakable text, Kokoro
   analysis.py     deterministic comparison, grounding and citation checks
-frontend/app.py   Streamlit UI
+frontend/         Streamlit UI (app.py), the mic button with silence detection (mic_button.js), the Listen button (speaker_button.js), voice mode playback (voice_parts.js)
 evals/            benchmark questions + eval harness
 tests/            unit, MCP, graph, chat, transport, API and UI tests
 ```
@@ -247,7 +284,7 @@ tests/            unit, MCP, graph, chat, transport, API and UI tests
   like-for-like result comparisons rare.
 * PDF section detection is heuristic. GROBID would give better structure for non-arXiv papers.
 * Tables in PDFs are read as text. A table extractor would improve result extraction.
-* Chat answers arrive in one piece (no streaming).
+* Typed chat answers arrive in one piece; only voice mode streams them.
 * Ideas: web search (e.g. Tavily) to find official code linked from project pages, export to LaTeX/Overleaf,
   scheduled "what's new on my topic" digests, LangSmith tracing dashboards, MCP OAuth for remote deployment.
 

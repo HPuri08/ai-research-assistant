@@ -18,7 +18,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
       # No sentence-transformers in CI: tests use the offline hash embedder.
-      - run: pip install -e ".[ui,dev]"
+      - run: pip install -e ".[ui,voice,dev]"
       - run: ruff check src tests evals frontend
       - run: pytest -q
 
