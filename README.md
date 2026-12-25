@@ -221,17 +221,6 @@ python evals/run_evals.py --in-process
 
 ---
 
-## Design decisions (interview talking points)
-
-* **Why MCP instead of plain LangChain tools?** The tools are reusable outside this app (Claude Desktop, other agents), each runs as its own service that can scale independently in Docker, and the protocol gives a clean contract between agents and capabilities.
-* **Why pin `mcp<2`?** The MCP Python SDK 2.x renamed `FastMCP` to `MCPServer`, but `langchain-mcp-adapters` still imports the v1 module. The pin keeps the stack compatible; migrating is a small rename once the adapter supports v2.
-* **Deterministic where possible:** search ranking (reciprocal rank fusion), comparison tables, plots, references and citation checks need no LLM. That cuts cost, removes a hallucination surface, and makes those parts unit-testable.
-* **Two model tiers:** a strong model for planning, selection, critique and writing; a cheaper one for per-paper extraction and the GitHub agent, which run N times in parallel.
-* **Graceful degradation:** if one search source fails, the other is used. If a PDF can't be downloaded, the paper is analysed from its abstract and clearly flagged as `abstract_only`, both in the UI and to the writer.
-* **Polite API usage:** per-host rate limiting (arXiv asks for 3 s between requests), retries with exponential backoff and jitter, and `Retry-After` support.
-* **Check only what the LLM can fix:** the citation check runs on the writer's own draft, before the generated table, figures and references are inserted. An earlier version checked the assembled review, so a dataset name copied from a paper ("Environment in [23]") failed the check, and the writer was sent back to fix a citation it never wrote. Reference numbers from paper text are now rewritten as "(ref. 23)" everywhere they reach an LLM or the reader.
-* **Follow-up chat without a giant prompt:** the chat agent gets a compact view of the job (sources, analyses, critique, review) and retrieves details from the papers' full text on demand, by source number. Older turns are summarised by the cheaper model, so a conversation can run far longer than one context window.
-
 ## Project structure
 
 ```
