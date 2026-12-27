@@ -1,4 +1,4 @@
-# 📚 AI Research Assistant: an Autonomous Multi-Agent Literature Reviewer
+# 📚 Research Assistant: an Autonomous Multi-Agent Literature Reviewer
 
 Give it a research question. A team of agents searches arXiv and Semantic Scholar, picks the right papers,
 reads them in full, extracts methods, equations, datasets and results, checks whether the code is on GitHub
@@ -19,48 +19,98 @@ Then you can keep asking follow-up questions, answered from the papers' full tex
 | Extracted numbers can't be trusted | Every extracted result must include a verbatim evidence quote. The system checks each quote against the paper text and reports an **evidence-grounding rate**. |
 | Comparing numbers across different benchmarks | Results are only compared within the same dataset + metric group (with metric-name normalisation and lower-is-better detection). |
 | PDF text destroys equations | For arXiv papers, equations are extracted from the **LaTeX source**, not the PDF. |
-| No idea if a paper is reproducible | A GitHub agent finds the official repo (paper link > README cites arXiv id > title match) and scores reproducibility with a transparent, explainable heuristic. |
+| No idea if a paper is reproducible | A GitHub agent finds the official repo and scores reproducibility with a transparent, explainable heuristic. A link in the paper counts as its code only if the text around it says so ("code is available at"), not when it points to a tool the paper used. Re-implementations that merely cite the paper are never rated high confidence. |
 | Agents are expensive and unpredictable | LLMs only make judgment calls. Search fusion, comparison tables, plots, references and citation checks are deterministic code behind MCP tools. The GitHub agent only calls the LLM when the evidence is ambiguous. |
 | Fully autonomous = no control | Optional **human-in-the-loop** step (LangGraph `interrupt`) to approve or edit the paper list before the expensive analysis starts. |
 | The review is a dead end | A **follow-up chat** per review: an agent answers questions by looking things up in the papers' full text (RAG), cites `[n]`, and shows which lookups it made. |
 
 ## Architecture
 
+### System overview
+
 ```mermaid
 flowchart LR
-    Q([Research question]) --> P[🧭 Planner]
-    P --> S[🔎 Search<br/>RRF fusion]
-    S --> R[📚 Researcher agent<br/>ReAct + citation graph]
-    R --> H{🙋 Human approval<br/>optional}
-    H --> A1[🔬 Paper Analysis agent<br/>× N in parallel]
-    H --> G1[🐙 GitHub agent<br/>× N in parallel]
-    A1 --> C[📊 Compare + plots]
-    G1 --> C
-    C --> CR[🧐 Critical Reviewer]
-    CR --> W[✍️ Literature Review agent]
-    W --> V[✅ Verify citations]
-    V -- invalid citations --> W
-    V --> OUT([Review.md + BibTeX + figures])
-    OUT --> ASK[💬 Follow-up chat agent]
-
-    subgraph MCP["MCP servers (streamable HTTP)"]
-      direction TB
-      m1[paper_search]
-      m2[paper_reader + Chroma]
-      m3[citation_tool]
-      m4[comparison_tool]
-      m5[plot_tool]
-      m6[github_tool]
+    subgraph clients["Clients"]
+        direction TB
+        UI["Streamlit UI"]
+        CLI["CLI<br/>ra-research"]
     end
-    S & R -.-> m1
-    R -.-> m3
-    A1 -.-> m2
-    A1 -.-> m4
-    G1 -.-> m6
-    C -.-> m4 & m5
-    W -.-> m3
-    ASK -.-> m2
+
+    API["FastAPI backend<br/>ra-api"]
+    WF["LangGraph workflow<br/>agents + deterministic steps"]
+    LLM["LLM<br/>main + fast model"]
+
+    subgraph mcp["MCP servers · ra-servers"]
+        direction TB
+        PS["paper_search"]
+        PR["paper_reader"]
+        CT["citation_tool"]
+        CMP["comparison_tool"]
+        PL["plot_tool"]
+        GH["github_tool"]
+    end
+
+    subgraph ext["External APIs"]
+        direction TB
+        ARX["arXiv"]
+        S2["Semantic Scholar"]
+        GIT["GitHub"]
+    end
+
+    DATA[("data/<br/>papers · Chroma · jobs")]
+
+    UI -->|REST| API --> WF
+    CLI --> WF
+    WF --> LLM
+    WF -->|MCP · streamable HTTP| mcp
+    PS --> ARX & S2
+    PR -->|PDF + LaTeX| ARX
+    CT --> S2
+    GH --> GIT
+    mcp --- DATA
 ```
+
+### Agent workflow
+
+```mermaid
+flowchart TD
+    Q([Research question])
+
+    subgraph stage1["1 · Find papers"]
+        P["Planner"] --> S["Search<br/>arXiv + Semantic Scholar, rank fusion"] --> R["Researcher agent<br/>selects papers, walks the citation graph"]
+    end
+
+    H{"Human approval<br/>(optional)"}
+
+    subgraph stage2["2 · Read and check every paper, in parallel"]
+        A["Paper Analysis agent<br/>methods, results + evidence quotes"]
+        G["GitHub agent<br/>official code, reproducibility"]
+    end
+
+    subgraph stage3["3 · Compare and write"]
+        C["Compare + plots"] --> CR["Critical Reviewer"] --> W["Literature Review agent"] --> V{"Verify citations"}
+        V -- "invalid [n]: rewrite once" --> W
+    end
+
+    OUT(["review.md · references.bib · figures"])
+    CHAT["Follow-up chat agent<br/>answers from the papers' full text"]
+
+    Q --> P
+    R --> H
+    H --> A & G
+    A & G --> C
+    V -- valid --> OUT
+    OUT --> CHAT
+
+    classDef llm fill:#ede9fe,stroke:#7c3aed,color:#1e1b4b
+    classDef code fill:#e0f2fe,stroke:#0284c7,color:#082f49
+    classDef human fill:#fef3c7,stroke:#d97706,color:#451a03
+    class P,R,A,G,CR,W,CHAT llm
+    class S,C,V code
+    class H human
+```
+
+<sub>Purple: LLM step · Blue: deterministic code · Amber: you. LLMs only make judgment calls; search fusion, comparison tables, plots, references and citation checks are plain code.</sub>
 
 ### Agents
 
@@ -76,14 +126,14 @@ flowchart LR
 
 ### MCP servers
 
-| Server | Tools | Resources / prompts |
-|---|---|---|
-| `paper_search` | `search_papers` (arXiv + Semantic Scholar, de-duplicated, reciprocal rank fusion), `get_paper` | `papers://cached`, prompt `literature_review` |
-| `paper_reader` | `ingest_paper` (PDF → sections, LaTeX → equations, chunks → Chroma), `search_paper`, `get_paper_section`, `get_equations`, `list_ingested_papers` | `paper://{id}/fulltext` |
-| `citation_tool` | `get_citation_info`, `get_citing_papers`, `get_references`, `get_bibtex`, `format_references` (APA/IEEE) | |
-| `comparison_tool` | `save_paper_analysis`, `get_paper_analysis`, `compare_papers`, `get_comparable_results`, `check_evidence_grounding` | |
-| `plot_tool` | `plot_results`, `plot_custom`, `plot_publication_timeline` (returns MCP image content) | |
-| `github_tool` | `find_code_for_paper`, `get_repo_health`, `read_repo_readme`, `search_repositories` | |
+| Server | Used by | Tools | Resources / prompts |
+|---|---|---|---|
+| `paper_search` | Search, Researcher | `search_papers` (arXiv + Semantic Scholar, de-duplicated, reciprocal rank fusion), `get_paper` | `papers://cached`, prompt `literature_review` |
+| `paper_reader` | Paper Analysis, Follow-up chat | `ingest_paper` (PDF → sections, LaTeX → equations, chunks → Chroma), `search_paper`, `get_paper_section`, `get_equations`, `list_ingested_papers` | `paper://{id}/fulltext` |
+| `citation_tool` | Researcher, Literature Review | `get_citation_info`, `get_citing_papers`, `get_references`, `get_bibtex`, `format_references` (APA/IEEE) | |
+| `comparison_tool` | Paper Analysis, Compare | `save_paper_analysis`, `get_paper_analysis`, `compare_papers`, `get_comparable_results`, `check_evidence_grounding` | |
+| `plot_tool` | Compare | `plot_results`, `plot_custom`, `plot_publication_timeline` (returns MCP image content) | |
+| `github_tool` | GitHub agent | `find_code_for_paper`, `get_repo_health`, `read_repo_readme`, `search_repositories` | |
 
 All servers are independent processes, so they also work in **Claude Desktop** or any other MCP client (see below).
 Tools carry MCP annotations (`readOnlyHint`, `openWorldHint`) so clients can tell read-only tools from tools that write.
