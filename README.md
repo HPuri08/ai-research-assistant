@@ -1,5 +1,7 @@
 # 📚 Research Assistant: an Autonomous Multi-Agent Literature Reviewer
 
+[![CI](https://github.com/HPuri08/ai-research-assistant/actions/workflows/ci.yml/badge.svg)](https://github.com/HPuri08/ai-research-assistant/actions/workflows/ci.yml)
+
 Give it a research question. A team of agents searches arXiv and Semantic Scholar, picks the right papers,
 reads them in full, extracts methods, equations, datasets and results, checks whether the code is on GitHub
 and how reproducible it is, compares the approaches, finds research gaps, and writes a **cited literature review**.
@@ -145,7 +147,7 @@ Tools carry MCP annotations (`readOnlyHint`, `openWorldHint`) so clients can tel
 Requirements: Python 3.11+, an LLM API key (Anthropic by default; OpenAI or local Ollama also work).
 
 ```bash
-git clone <your-repo-url> && cd ai-research-assistant
+git clone https://github.com/HPuri08/ai-research-assistant.git && cd ai-research-assistant
 python -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
 pip install -e ".[rag,ui,voice,dev]"
 cp .env.example .env          # Windows: copy .env.example .env  — then add ANTHROPIC_API_KEY
