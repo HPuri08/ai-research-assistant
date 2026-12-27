@@ -124,6 +124,25 @@ def test_evidence_grounding_flags_invented_quotes():
     assert quote_support("achieves an accuracy of 87.5 on MNLI with RoBERTa large", text) > 0.6
 
 
+def test_quote_support_repairs_broken_escapes():
+    # The model's "\u00b1" (±) arrived as NUL + "b1"; the paper has a real ±.
+    text = "Table 3. GPT-2 M (LoRA) 0.35M 70.4±.1 8.85±.02 46.8±.2 71.8±.1 2.53±.02"
+    assert quote_support("GPT-2 M (LoRA) 0.35M 70.4\x00b1.1 8.85\x00b1.02 46.8\x00b1.2", text) == 1.0
+    assert quote_support("GPT-2 M (LoRA) 0.35M 75.9\x00b1.1 9.99\x00b1.02 50.1\x00b1.2", text) < 0.6
+
+
+def test_quote_support_checks_each_part_of_an_ellipsis_quote():
+    text = "Full-FT 94.7±0.3 92.1±0.4 93.5±0.2 90.7±0.2 87.3 and LoRA 94.0±0.1 91.2±0.3 88.8±0.3 81.9"
+    for ellipsis in ("...", "…", "[...]", ". . ."):
+        assert quote_support(f"Full-FT 94.7±0.3 {ellipsis} 90.7±0.2 87.3", text) == 1.0
+    # An ellipsis must not hide an invented number, even a short one.
+    assert quote_support("Full-FT 94.7±0.3 ... 99.9", text) == 0.0
+    assert quote_support("Full-FT 94.7±0.3 ... 90.7±0.2 77.7", text) < 0.6
+    # Numbers are matched as whole words: "7.3" is not found inside "87.3".
+    assert quote_support("Full-FT 94.7±0.3 ... 7.3", text) == 0.0
+    assert quote_support("...", text) == 0.0
+
+
 def test_check_citations():
     md = "LoRA [1] and prefix tuning [2, 3] differ; see also [2-4] and [9].\n\n## References\n[1] x\n[12] y"
     report = check_citations(md, n_sources=4)
@@ -145,3 +164,37 @@ def test_shared_datasets_match_across_spellings():
     a = _analysis("p1", [], datasets=["GLUE (MNLI)"])
     b = _analysis("p2", [], datasets=["glue mnli"])
     assert build_comparison([a, b])["shared_datasets"] == {"GLUE (MNLI)": ["p1", "p2"]}
+
+
+def test_paper_links_are_judged_by_the_text_before_them():
+    from research_assistant.mcp_servers.github_tool import link_context, presented_as_own_code
+
+    def own(text, repo):
+        return presented_as_own_code(link_context(text, repo))
+
+    flash = "fuse many elementwise operations [53].\n1FlashAttention code is available at https://github.com/HazyResearch/flash-attention"
+    assert own(flash, "HazyResearch/flash-attention") is True
+    apex = "## Acknowledgments\nOur implementation uses Apex's FMHA code (https://github.com/NVIDIA/apex/tree/master)"
+    assert own(apex, "NVIDIA/apex") is False
+    # BigBird: its own code is a goo.gle link; the GitHub link right after it is fairseq, a tool it used.
+    bigbird = "1code available at http://goo.gle/bigbird-transformer 2https://github.com/pytorch/fairseq/tree/master"
+    assert link_context(bigbird, "pytorch/fairseq") == "2"
+    assert own(bigbird, "pytorch/fairseq") is None
+    assert own("the dataset is available at https://github.com/x/data", "x/data") is None
+    assert own("We release our models at https://github.com/microsoft/LoRA", "microsoft/LoRA") is True
+    assert link_context("no links here", "a/b") is None
+
+
+def test_high_confidence_needs_hard_evidence():
+    from research_assistant.agents.graph import high_confidence_ok
+
+    paper = {"authors": ["Neil Houlsby", "Andrei Giurgiu"], "title": "Parameter-Efficient Transfer Learning for NLP"}
+    cited = {"readme_mentions_paper": True}
+    reimpl = {"repo": "kpe/bert-for-tf2", "evidence": "readme_cites_arxiv_id"}
+    assert not high_confidence_ok("kpe/bert-for-tf2", [reimpl], cited, paper)  # cites the paper, not an author
+    assert high_confidence_ok("nhoulsby/adapters", [], cited, paper)  # README cites it + author owner
+    assert not high_confidence_ok("nhoulsby/adapters", [], {"readme_mentions_paper": False}, paper)
+    linked = {"repo": "google-research/adapter-bert", "evidence": "paper_link", "own_code": None}
+    assert high_confidence_ok("google-research/adapter-bert", [linked], None, paper)
+    tool = {"repo": "pytorch/fairseq", "evidence": "paper_link", "own_code": False}
+    assert not high_confidence_ok("pytorch/fairseq", [tool], None, paper)

@@ -200,6 +200,27 @@ Add to `claude_desktop_config.json` (use absolute paths):
   }
 }
 ```
+On Windows, use the full path to `python.exe` and double every backslash:
+```json
+{
+  "mcpServers": {
+    "paper_search": {
+      "command": "C:\\path\\to\\ai-research-assistant\\.venv\\Scripts\\python.exe",
+      "args": ["-m", "research_assistant.mcp_servers.paper_search"],
+      "env": {
+        "DATA_DIR": "C:\\path\\to\\ai-research-assistant\\data",
+        "SEMANTIC_SCHOLAR_API_KEY": "your-key"
+      }
+    }
+  }
+}
+```
+If you installed without a virtual environment, use the path printed by `python -c "import sys; print(sys.executable)"`.
+
+**API keys:** Claude Desktop may not find your `.env`, because the servers look for it starting from the folder they are
+launched in. Put the keys in each server's `env` block instead: `SEMANTIC_SCHOLAR_API_KEY` for `paper_search` and
+`citation_tool`, `GITHUB_TOKEN` for `github_tool`. Both are optional; leave out any you don't have. No LLM key is needed.
+
 Add the other four the same way. Then choose the `literature_review` prompt in Claude Desktop. To debug a single server, use `make inspector` (MCP Inspector).
 
 ### Troubleshooting
@@ -220,7 +241,7 @@ Add the other four the same way. Then choose the `literature_review` prompt in C
 ## Testing and evaluation
 
 ```bash
-pytest -q        # 88 tests, all passing, ~2 min, no network or API keys needed
+pytest -q        # 92 tests, all passing, ~3 min, no network or API keys needed
 ```
 
 * **MCP servers** are tested through a real MCP client session against recorded API responses (arXiv Atom XML, Semantic Scholar, GitHub), a generated PDF and a LaTeX source bundle.
@@ -247,11 +268,23 @@ python evals/run_evals.py --in-process
 | repo accuracy | official repo correctly identified |
 | tokens, seconds | cost and latency per review |
 
-Results for the efficient-attention question (best of two runs, 2026-11-30, `--max-papers 6`):
+Results: mean of 3 runs, with the range across runs in brackets (2026-12-27, `--max-papers 6`):
 
 | question | cand. recall | sel. recall | grounding | citations valid | citation coverage | repo acc. | tokens | s |
 |---|---|---|---|---|---|---|---|---|
-| efficient-attention | 0.33 | 0.33 | 0.978 | ✅ | 1.0 | 1.0 | 102,437 | 321 |
+| efficient-attention | 0.50 [0.50–0.50] | 0.78 [0.67–0.83] | 0.95 [0.91–1.0] | 3/3 | 1.0 | 1.0 [1.0–1.0] | 126k | 172 |
+| rag | 0.53 [0.40–0.60] | 0.60 [0.60–0.60] | 0.91 [0.85–1.0] | 3/3 | 1.0 | –* | 118k | 181 |
+| peft | 0.47 [0.40–0.60] | 0.67 [0.40–0.80] | 0.96 [0.94–1.0] | 3/3 | 1.0 | 0.67 [0.60–0.75] | 122k | 162 |
+
+\* None of the selected papers has a known official repo in the benchmark (DPR and Self-RAG weren't selected).
+
+Selection recall is higher than candidate recall because the Researcher agent finds missing key papers
+with its own tool calls. The PEFT repo misses are Prompt Tuning (2 of 3 runs: GitHub search doesn't
+return `google-research/prompt-tuning` for its title or arXiv id) and BitFit (2 of 3 runs).
+
+Each run also writes `evals/results/eval_<time>_details.json` with the queries, the selected and missed
+key papers, the repos found, every result that failed grounding (with its evidence quote) and all errors.
+Results vary from run to run, so compare changes over several runs.
 
 ---
 

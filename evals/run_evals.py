@@ -55,11 +55,36 @@ def score(case: dict, state: dict, seconds: float, usage: dict) -> dict:
     }
 
 
+def details(case: dict, state: dict) -> dict:
+    """What a summary row can't explain: which papers, which errors, which quotes failed grounding."""
+    key = set(case["key_papers"])
+    titles = {p["paper_id"]: p["title"] for p in [*state.get("candidates", []), *state.get("selected", [])]}
+    evidence = {(a["paper_id"], r.get("dataset"), r.get("metric"), r.get("value")): r.get("evidence")
+                for a in state.get("analyses", []) for r in a.get("results", [])}
+    return {
+        "id": case["id"],
+        "queries": state.get("plan", {}).get("search_queries", []),
+        "selected": [{"paper_id": p["paper_id"], "title": p["title"], "key_paper": p["paper_id"] in key}
+                     for p in state.get("selected", [])],
+        "missed_key_papers": sorted(key - {p["paper_id"] for p in state.get("selected", [])}),
+        "candidates": [{"paper_id": c["paper_id"], "title": c["title"]} for c in state.get("candidates", [])],
+        "repos": [{"paper_id": r["paper_id"], "official_repo": r.get("official_repo"),
+                   "confidence": r.get("confidence"), "expected": case.get("official_repos", {}).get(r["paper_id"])}
+                  for r in state.get("code_reports", [])],
+        "grounding": [{"paper_id": g["paper_id"], "title": titles.get(g["paper_id"]),
+                       "n_results": g["n_results"], "n_grounded": g["n_grounded"],
+                       "ungrounded": [{**u, "evidence": evidence.get((g["paper_id"], u["dataset"], u["metric"], u["value"]))}
+                                      for u in g.get("ungrounded", [])]}
+                      for g in state.get("grounding", [])],
+        "errors": state.get("errors", []),
+    }
+
+
 async def main(args: argparse.Namespace) -> None:
     cases = [json.loads(line) for line in (HERE / "benchmark.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
     if args.only:
         cases = [c for c in cases if c["id"] in args.only]
-    rows = []
+    rows, extra = [], []
     async with research_session(in_process=args.in_process) as graph:
         for case in cases:
             print(f"\n=== {case['id']}: {case['question']}")
@@ -70,19 +95,21 @@ async def main(args: argparse.Namespace) -> None:
                 lambda ev: print(f"  [{ev['node']}] {ev['message'][:110]}"), callbacks=[usage],
             )
             rows.append(score(case, result["state"], time.time() - start, usage.usage_metadata))
+            extra.append(details(case, result["state"]))
             print(json.dumps(rows[-1]))
 
     out = HERE / "results"
     out.mkdir(exist_ok=True)
     path = out / f"eval_{datetime.now():%Y%m%d_%H%M%S}.json"
     path.write_text(json.dumps(rows, indent=2))
+    path.with_name(path.stem + "_details.json").write_text(json.dumps(extra, indent=2, ensure_ascii=False), encoding="utf-8")
 
     cols = ["id", "candidate_recall", "selection_recall", "grounding_rate", "citation_valid",
             "citation_coverage", "repo_accuracy", "tokens", "seconds"]
     print("\n| " + " | ".join(cols) + " |\n|" + "---|" * len(cols))
     for r in rows:
         print("| " + " | ".join(str(r[c]) for c in cols) + " |")
-    print(f"\nSaved to {path}")
+    print(f"\nSaved to {path} (+ _details.json)")
 
 
 if __name__ == "__main__":

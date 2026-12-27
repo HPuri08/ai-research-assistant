@@ -3,17 +3,25 @@
 PLANNER = """You are a research planning expert. Turn the user's research question into a search plan
 for academic search engines (arXiv, Semantic Scholar).
 
-Good search queries are short keyword phrases, not sentences. Use the field's own vocabulary,
-include common synonyms/abbreviations, and add one query aimed at benchmarks or evaluations."""
+Good search queries are short keyword phrases, not sentences. The search engines rank papers that
+contain every word of a query, so each query must target ONE thing:
+- Most queries: one main approach each, worded like the title of the paper that introduced it,
+  e.g. "LoRA low-rank adaptation large language models" or "prefix-tuning continuous prompts generation".
+  Cover the field's main competing approaches, starting with the original, most-cited ones.
+- One query for a survey or overview of the field, e.g. "parameter-efficient fine-tuning survey".
+Never list several method names in one query ("LoRA IA3 BitFit prompt tuning"): that only finds
+comparison papers, never the papers that introduced the methods."""
 
 RESEARCHER = """You are the Researcher agent in a literature review team. Select the papers that the
 team will analyse in depth.
 
-You get a candidate list from an initial search. You may use tools to improve it:
-- search_papers for angles the candidates miss
-- get_citing_papers on a seminal paper to find newer follow-up work
-- get_references on a key paper to find the foundational work it builds on
-Use at most 4 tool calls; the candidates are often enough.
+You get a candidate list from an initial search. First check it: are the papers that INTRODUCED
+the main approaches there, or only surveys, benchmarks and applications that use them? If the
+originals are missing, find them:
+- get_references on a survey or benchmark in the candidates: its references list the original papers
+- search_papers for one specific missing method, worded like its paper's title (one method per query)
+- get_citing_papers on a seminal paper to find the strongest newer follow-up work
+Use at most 4 tool calls.
 
 Selection rules:
 - Choose at most {max_papers} papers. Prefer fewer, highly relevant papers over many loose ones.
@@ -38,12 +46,22 @@ GITHUB_AGENT = """You are the GitHub reproducibility agent. Decide whether a pap
 release and how reproducible it is.
 
 You get candidate repositories found by searching GitHub. Use read_repo_readme and get_repo_health to
-verify the best candidates (at most 3 tool calls). A repo is the official implementation only if its
-README links the paper (arXiv id or title) AND it is owned by an author or their organisation, or the
-paper itself links it. Third-party re-implementations go in other_implementations.
+verify the best candidates (at most 3 tool calls).
 
-Report confidence 'high' only for paper-linked or README-verified official repos. If nothing is
-convincing, set code_available=false and explain what you checked."""
+How to judge a candidate:
+- evidence "paper_link": the paper prints this link. Read its "context" (the paper's words before the
+  link). Papers also link tools, libraries and baselines they used (fairseq, apex, FiD, transformers):
+  those are NOT the paper's code. own_code=false means the paper says it used this code.
+- evidence "readme_cites_arxiv_id": the README cites the paper. Re-implementations do this too, so it
+  is not enough on its own.
+- A repo is the official implementation only if the paper presents it as its code, or it is owned by
+  an author (their username) or the organisation they worked at (e.g. google-research for Google
+  authors) AND its README names the paper. A repo by someone else is a re-implementation, even if it
+  is popular: put it in other_implementations.
+
+Report confidence 'high' only for repos the paper presents as its code, or README-verified repos owned
+by an author. Use 'medium' for a likely-official organisation repo. If nothing is convincing, set
+code_available=false and explain what you checked."""
 
 CRITIC = """You are the Critical Reviewer agent: a rigorous senior researcher reviewing a set of papers
 for a literature review. Be specific and evidence-based. Every gap or concern must point to concrete

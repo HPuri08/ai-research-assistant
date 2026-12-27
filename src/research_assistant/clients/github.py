@@ -79,11 +79,12 @@ class GitHubClient:
         self._client = client or make_client(headers=headers)
         self._search_limiter = _search_limiter_auth if settings.github_token else _search_limiter_anon
 
-    async def search_repositories(self, query: str, limit: int = 5) -> list[dict]:
+    async def search_repositories(self, query: str, limit: int = 5, sort: str | None = "stars") -> list[dict]:
+        """sort="stars" puts popular repos first; sort=None is GitHub's best match, which finds a paper's
+        own repo by its title far better (sorting by stars favours awesome-lists that cite everything)."""
+        params = {"q": query, "per_page": limit, **({"sort": sort, "order": "desc"} if sort else {})}
         resp = await request_with_retry(
-            self._client, "GET", f"{API}/search/repositories",
-            params={"q": query, "sort": "stars", "order": "desc", "per_page": limit},
-            limiter=self._search_limiter,
+            self._client, "GET", f"{API}/search/repositories", params=params, limiter=self._search_limiter,
         )
         return [
             {
@@ -140,7 +141,7 @@ class GitHubClient:
         )
         score, breakdown = score_repo(**kwargs, readme_length=len(readme))
         return RepoHealth(
-            repo=repo,
+            repo=meta.get("full_name") or repo,  # the current name: GitHub redirects moved/renamed repos
             url=meta.get("html_url", f"https://github.com/{repo}"),
             forks=meta.get("forks_count", 0),
             open_issues=meta.get("open_issues_count", 0),

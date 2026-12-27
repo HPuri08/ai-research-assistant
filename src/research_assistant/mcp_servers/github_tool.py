@@ -1,9 +1,15 @@
 """MCP server: github_tool — find a paper's code and assess how reproducible it is.
 
-Candidate repos are collected from three sources, strongest first:
-  1. GitHub links printed in the paper itself          -> 'paper_link'   (likely official)
-  2. Repos whose README mentions the arXiv id          -> 'readme_cites_arxiv_id'
-  3. Repos matching the paper title                    -> 'title_match'  (often unofficial)
+Candidate repos are collected from three sources:
+  1. GitHub links printed in the paper itself          -> 'paper_link'
+  2. Repos whose README mentions the arXiv id          -> 'readme_cites_arxiv_id' (often re-implementations)
+  3. Repos matching the paper title                    -> 'title_match'
+
+A paper also links tools and baselines it used ("we use fairseq", "FiD"), so each paper link carries the
+text just before it, and `own_code` says whether the paper presents it as its own code: true ("our code
+is available at"), false ("our implementation uses ...") or null (can't tell). Ranking: own-code paper
+links, paper links we can't judge, exact-title matches (GitHub's best match), README citations (often
+re-implementations and paper lists), then links to code the paper used.
 """
 
 from __future__ import annotations
@@ -34,6 +40,32 @@ def title_query(title: str, max_words: int = 6) -> str:
     return " ".join(words[:max_words])
 
 
+_OWN_CODE_RE = re.compile(
+    r"\bour\s+(source\s+)?(code|implementations?|models?|library|package|checkpoints?)\b"
+    r"|\b(code|implementations?|software|library|package|models?|checkpoints?)\b[^.]{0,40}\b(available|released)\b"
+    r"|\bwe\s+(release|open[- ]source|make\s+\w+\s+available)|\bcode\s*:",
+    re.I,
+)
+_USED_TOOL_RE = re.compile(r"\b(uses?|used|using|based\s+on|built\s+on|adapted\s+from|borrowed\s+from)\b", re.I)
+
+
+def link_context(text: str, repo: str, window: int = 200) -> str | None:
+    """The paper's words just before its link to `repo`, back to the previous URL; None if not in the text."""
+    i = text.lower().find(repo.lower())
+    if i < 0:
+        return None
+    before = re.sub(r"(https?://)?(www\.)?github\.com/$", "", text[max(0, i - window):i])
+    return " ".join(re.split(r"https?://\S+", before)[-1].split())
+
+
+def presented_as_own_code(context: str) -> bool | None:
+    """'FlashAttention code is available at' -> True; 'Our implementation uses Apex's FMHA code (' -> False;
+    a bare footnote marker -> None (can't tell: the GitHub agent decides from the context)."""
+    if _USED_TOOL_RE.search(context[-45:]):
+        return False
+    return True if _OWN_CODE_RE.search(context[-120:]) else None
+
+
 @mcp.tool(annotations=READ_ONLY_WEB)
 async def find_code_for_paper(
     title: str,
@@ -54,10 +86,13 @@ async def find_code_for_paper(
     arxiv_id = clean_arxiv_id(arxiv_id) if arxiv_id else None
 
     links = list(known_links or [])
+    texts = []
     if paper_id:
-        for source in (load_parsed(paper_id), load_paper_meta(paper_id)):
+        parsed, meta = load_parsed(paper_id), load_paper_meta(paper_id)
+        for source in (parsed, meta):
             if source:
                 links += source.code_links
+        texts = [t for t in (parsed.full_text() if parsed else "", meta.abstract if meta else "") if t]
 
     candidates: dict[str, dict] = {}
 
@@ -71,7 +106,13 @@ async def find_code_for_paper(
             candidates[key] = {"repo": repo, "url": f"https://github.com/{repo}", "evidence": evidence, **extra}
 
     for link in links:
-        add(link, "paper_link")
+        try:
+            repo = parse_repo(link)
+        except ValueError:
+            continue
+        context = next((c for c in (link_context(t, repo) for t in texts) if c is not None), None)
+        own = presented_as_own_code(context) if context else None
+        add(link, "paper_link", own_code=own, **({"context": context[-160:]} if context else {}))
 
     client = GitHubClient()
     errors = []
@@ -82,17 +123,28 @@ async def find_code_for_paper(
                     add(r["repo"], "readme_cites_arxiv_id", stars=r["stars"], description=r["description"])
             except Exception as exc:
                 errors.append(f"arxiv-id search: {exc}")
-        if len(candidates) < 3:
-            try:
-                for r in await client.search_repositories(f"{title_query(title)} in:name,description,readme", limit=5):
-                    add(r["repo"], "title_match", stars=r["stars"], description=r["description"])
-            except Exception as exc:
-                errors.append(f"title search: {exc}")
+        # Always search by title too: an official repo often names the paper but not its arXiv id,
+        # while re-implementations cite the id. The exact title, best match first, finds it best;
+        # title keywords are the fallback.
+        try:
+            exact = f'"{title.replace(chr(34), "")}" in:readme'
+            found = await client.search_repositories(exact, limit=5, sort=None) or await client.search_repositories(
+                f"{title_query(title)} in:name,description,readme", limit=5, sort=None)
+            for r in found:
+                add(r["repo"], "title_match", stars=r["stars"], description=r["description"])
+        except Exception as exc:
+            errors.append(f"title search: {exc}")
     finally:
         await client.aclose()
 
-    order = {"paper_link": 0, "readme_cites_arxiv_id": 1, "title_match": 2}
-    ranked = sorted(candidates.values(), key=lambda c: (order[c["evidence"]], -(c.get("stars") or 0)))[:6]
+    def rank(c: dict) -> tuple[int, int]:
+        if c["evidence"] == "paper_link":
+            return {True: 0, None: 1, False: 4}[c.get("own_code")], 0
+        if c["evidence"] == "title_match":
+            return 2, 0  # keep GitHub's best-match order: the paper's own repo usually comes first
+        return 3, -(c.get("stars") or 0)
+
+    ranked = sorted(candidates.values(), key=rank)[:10]  # stable: ties keep the order they were found in
     return {"title": title, "arxiv_id": arxiv_id, "candidates": ranked, "errors": errors}
 
 

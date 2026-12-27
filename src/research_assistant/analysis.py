@@ -124,6 +124,16 @@ def comparable_results(analyses: list[PaperAnalysis], min_papers: int = 2) -> li
 
 # --- verification ---
 
+# A "\u00XX" escape that lost its "\u00" on the way out of the model: "70.4\x00b1.1" is "70.4±.1".
+_BROKEN_ESCAPE_RE = re.compile(r"\x00([0-9a-fA-F]{2})")
+# "...", ". . .", "[...]" and "…": where a quote skips part of the paper's text.
+_ELLIPSIS_RE = re.compile(r"\[?\s*(?:\.\s*){3,}\]?|…")
+
+
+def _repair_escapes(text: str) -> str:
+    return _BROKEN_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), text)
+
+
 def _norm_text(text: str) -> str:
     text = text.lower().replace("ﬁ", "fi").replace("ﬂ", "fl")
     return re.sub(r"[^a-z0-9.]+", " ", text).strip()
@@ -133,18 +143,27 @@ def _shingles(tokens: list[str], n: int) -> set[tuple[str, ...]]:
     return {tuple(tokens[i:i + n]) for i in range(max(len(tokens) - n + 1, 1))}
 
 
-def quote_support(quote: str, source_text: str, n: int = 4) -> float:
-    """Fraction of the quote's word 4-grams found in the source (1.0 = verbatim)."""
-    q = _norm_text(quote).split()
-    if not q:
-        return 0.0
-    if " ".join(q) in _norm_text(source_text):
+def _part_support(part: list[str], source: str, source_shingles: set, n: int) -> float:
+    if f" {' '.join(part)} " in f" {source} ":
         return 1.0
-    if len(q) < n:
+    if len(part) < n:
         return 0.0
-    src = _shingles(_norm_text(source_text).split(), n)
-    qs = _shingles(q, n)
-    return len(qs & src) / len(qs)
+    qs = _shingles(part, n)
+    return len(qs & source_shingles) / len(qs)
+
+
+def quote_support(quote: str, source_text: str, n: int = 4) -> float:
+    """How much of the quote appears in the source: 1.0 = verbatim, else the share of its word 4-grams found.
+
+    A quote that skips text with an ellipsis ("94.7 ... 87.3") is checked part by part, and scores
+    as its weakest part: every part must come from the paper, so an ellipsis can't hide an invented number.
+    """
+    parts = [p for p in (_norm_text(s).split() for s in _ELLIPSIS_RE.split(_repair_escapes(quote))) if p]
+    if not parts:
+        return 0.0
+    source = _norm_text(source_text)
+    source_shingles = _shingles(source.split(), n)
+    return min(_part_support(p, source, source_shingles, n) for p in parts)
 
 
 def evidence_grounding(analysis: PaperAnalysis, source_text: str, threshold: float = 0.6) -> dict:

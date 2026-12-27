@@ -89,6 +89,9 @@ class ResearchWorkflow:
         self.llm = llm
         self.fast_llm = fast_llm or llm
         self.settings = settings or get_settings()
+        # paper_id -> set once analyze_paper has ingested the paper. check_code waits for it, so the
+        # GitHub tool can read the text around the paper's links ("our code is available at").
+        self._ingested: dict[str, asyncio.Event] = {}
 
     # ------------------------------------------------------------------ planner
     async def plan(self, state: ResearchState) -> dict:
@@ -210,6 +213,7 @@ class ResearchWorkflow:
             return "compare"
         sends = []
         for paper in state["selected"]:
+            self._ingested.setdefault(paper["paper_id"], asyncio.Event())
             sends.append(Send("analyze_paper", {"paper": paper, "question": state["question"]}))
             sends.append(Send("check_code", {"paper": paper}))
         return sends
@@ -222,7 +226,11 @@ class ResearchWorkflow:
             args = {"paper_id": pid}
             if not pid.startswith("arxiv:") and paper.get("pdf_url"):
                 args["pdf_url"] = paper["pdf_url"]
-            ingest = await self.tools.call("paper_reader", "ingest_paper", args)
+            try:
+                ingest = await self.tools.call("paper_reader", "ingest_paper", args)
+            finally:  # success or not: check_code must not wait any longer
+                if pid in self._ingested:
+                    self._ingested[pid].set()
             status = ingest["status"]
             hits = await asyncio.gather(*[
                 self.tools.call("paper_reader", "search_paper", {"query": q, "paper_ids": [pid], "k": 4})
@@ -288,6 +296,11 @@ class ResearchWorkflow:
     async def check_code(self, payload: dict) -> dict:
         paper = payload["paper"]
         pid = paper["paper_id"]
+        if pid in self._ingested:
+            try:
+                await asyncio.wait_for(self._ingested[pid].wait(), timeout=180)
+            except TimeoutError:
+                log.warning("paper %s not ingested after 180 s; checking code without its text", pid)
         try:
             found = await self.tools.call("github_tool", "find_code_for_paper", {
                 "title": paper["title"], "arxiv_id": paper.get("arxiv_id"), "paper_id": pid,
@@ -298,15 +311,17 @@ class ResearchWorkflow:
                 report = CodeReport(paper_id=pid, code_available=False, confidence="none",
                                     evidence="No candidate repositories found on GitHub.")
                 path = "no candidates"
-            elif candidates[0]["evidence"] == "paper_link":
-                # Cheap path: the paper links its own code, no LLM judgment needed.
+            elif candidates[0]["evidence"] == "paper_link" and candidates[0].get("own_code"):
+                # Cheap path: the paper presents this link as its own code ("our code is available at"),
+                # no LLM judgment needed. Links to tools or baselines the paper used go to the agent.
                 top = candidates[0]
-                health = await self.tools.call("github_tool", "get_repo_health", {
-                    "repo": top["repo"], "arxiv_id": paper.get("arxiv_id"), "title": paper["title"]})
+                health = await self._repo_health(top["repo"], paper)
                 report = CodeReport(
-                    paper_id=pid, code_available=True, official_repo=top["repo"], confidence="high",
-                    evidence="The paper links this repository.", reproducibility_score=health["reproducibility_score"],
-                    notes=health_notes(health), other_implementations=[c["repo"] for c in candidates[1:4]],
+                    paper_id=pid, code_available=True, official_repo=(health or {}).get("repo") or top["repo"],
+                    confidence="high", evidence=f"The paper presents this repository as its code: \"…{top.get('context', '')[-100:]}\"",
+                    reproducibility_score=health["reproducibility_score"] if health else None,
+                    notes=health_notes(health) if health else ["Repository health could not be checked (GitHub API error)."],
+                    other_implementations=[c["repo"] for c in candidates[1:4]],
                 )
                 path = "paper link"
             else:
@@ -330,11 +345,26 @@ class ResearchWorkflow:
         result = await agent.ainvoke({"messages": [HumanMessage(msg)]}, config={"recursion_limit": 12})
         report: CodeReport = result["structured_response"]
         report.paper_id = paper["paper_id"]
-        if report.official_repo and report.reproducibility_score is None:
-            health = await self.tools.call("github_tool", "get_repo_health", {
-                "repo": report.official_repo, "arxiv_id": paper.get("arxiv_id"), "title": paper["title"]})
-            report.reproducibility_score = health["reproducibility_score"]
+        if report.official_repo:
+            health = await self._repo_health(report.official_repo, paper)
+            if report.confidence == "high" and not high_confidence_ok(report.official_repo, candidates, health, paper):
+                report.confidence = "medium"
+                report.notes.append("Confidence lowered to medium: the paper doesn't present this repo as its code, "
+                                    "and it isn't verified as the authors' own (README cites the paper + author owner).")
+            if health:
+                report.official_repo = health["repo"]  # current name, if the repo moved
+                if report.reproducibility_score is None:
+                    report.reproducibility_score = health["reproducibility_score"]
         return report
+
+    async def _repo_health(self, repo: str, paper: dict) -> dict | None:
+        """Repo health, or None if the check failed: the repo found is still worth reporting."""
+        try:
+            return await self.tools.call("github_tool", "get_repo_health", {
+                "repo": repo, "arxiv_id": paper.get("arxiv_id"), "title": paper["title"]})
+        except Exception as exc:
+            log.warning("repo health check failed for %s: %s", repo, exc)
+            return None
 
     # ------------------------------------------------------------------ comparison + plots (deterministic)
     async def compare(self, state: ResearchState) -> dict:
@@ -531,6 +561,19 @@ def compact_analysis(a: dict) -> dict:
     out = {k: v for k, v in a.items() if k != "results"}
     out["results"] = [{k: r[k] for k in ("dataset", "metric", "value", "method", "is_proposed_method")} for r in a.get("results", [])]
     return out
+
+
+def high_confidence_ok(repo: str, candidates: list[dict], health: dict | None, paper: dict) -> bool:
+    """'high' needs hard evidence: the paper links the repo (and not as a tool it used), or the README
+    cites the paper AND the owner is one of the authors. Re-implementations also cite the paper."""
+    cand = next((c for c in candidates if c["repo"].lower() == repo.lower()), None)
+    if cand and cand["evidence"] == "paper_link" and cand.get("own_code") is not False:
+        return True
+    if not (health and health.get("readme_mentions_paper")):
+        return False
+    owner = repo.split("/")[0].lower()
+    names = {w.lower() for a in paper.get("authors", []) for w in re.findall(r"[A-Za-z]+", a) if len(w) >= 4}
+    return any(n in owner for n in names)
 
 
 def health_notes(health: dict) -> list[str]:

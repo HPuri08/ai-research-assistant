@@ -13,8 +13,9 @@ class ResearchPlan(BaseModel):
     restated_question: str = Field(description="The research question, made precise")
     sub_questions: list[str] = Field(description="3-5 sub-questions the review must answer")
     search_queries: list[str] = Field(
-        description="3-5 diverse keyword queries (3-8 words each) for academic search engines. "
-        "Cover synonyms, the core method family, and evaluation/benchmark angles."
+        description="3-5 keyword queries (3-8 words each) for academic search engines. Each targets ONE "
+        "main approach, worded like its original paper's title; one query targets a survey of the field. "
+        "Never put several method names in one query."
     )
     inclusion_criteria: list[str] = Field(description="What makes a paper relevant")
     year_from: int | None = Field(None, description="Earliest publication year worth including, if the topic implies one")
